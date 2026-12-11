@@ -5,7 +5,7 @@ Notable changes to Satchel. The format follows
 [Semantic Versioning](https://semver.org/). Before 1.0, a minor version may
 rename configuration keys; the entry says so when it does.
 
-## [Unreleased]
+## [0.3.6] - 2026-12-11
 
 - Add a phone/tablet **Scan QR code** button on the wallet home screen (opening scanned Lightning invoices, addresses, and LNURLs straight into Send), hide QR scanner controls on desktop screens, and bundle a self-hosted `jsQR` fallback so camera scanning works in iOS/iPadOS Safari and Firefox as well as Chromium.
 - Accept and remember a trusted calling app's `return_to` URL (validated against `server.handoff_origins`, with `Referer`/`Origin` fallback) across deep links, handoff sign-ins, login/signup, and payment completion, showing a **Return to \<host\>** link in the top bar and on the payment receipt.
