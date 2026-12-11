@@ -2,7 +2,10 @@
 //! and posts it here in a top-level form, so one click opens the user's wallet.
 //! Also where any sign-in goes next (`next`), which must stay on this site.
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sqlx::FromRow;
+use url::Url;
 
 use crate::auth;
 use crate::db::Db;
@@ -11,12 +14,62 @@ use crate::util::{now, random_token};
 
 /// Where sign-ins go when `next` is missing or unsafe.
 pub(crate) const DEFAULT_NEXT: &str = "/wallet";
-/// Longest `next` kept. BOLT11 invoices with route hints can pass a kilobyte.
+/// Longest `next` or `return_to` kept. BOLT11 invoices with route hints can pass a kilobyte.
 const MAX_NEXT_LEN: usize = 2048;
 /// How long a used handoff event id is remembered: far past the ±120 s window.
 const EVENT_MEMORY_SECS: i64 = 600;
 /// How long the redirect, confirmation, and create-wallet steps stay usable.
 pub(crate) const PENDING_TTL_SECS: i64 = 600;
+/// How long a calling app's return link stays in the browser's cookie.
+pub(crate) const RETURN_TO_TTL_SECS: i64 = 1800;
+
+/// A validated link back to the trusted app that opened Satchel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReturnApp {
+    pub(crate) url: String,
+    pub(crate) label: String,
+}
+
+/// Validates an external return URL against `server.handoff_origins`.
+/// Only URLs whose origin is listed in `allowed_origins` are accepted, preventing
+/// open-redirect or phishing links. Embedded credentials and control characters are refused.
+pub(crate) fn safe_return_to(raw: &str, allowed_origins: &[String]) -> Option<ReturnApp> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_NEXT_LEN {
+        return None;
+    }
+    if !trimmed.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return None;
+    }
+    let url = Url::parse(trimmed).ok()?;
+    if !matches!(url.scheme(), "https" | "http") {
+        return None;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let origin = url.origin().ascii_serialization();
+    if !allowed_origins.iter().any(|allowed| allowed == &origin) {
+        return None;
+    }
+    let host = url.host_str()?;
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    let label = match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    };
+    Some(ReturnApp { url: url.into(), label })
+}
+
+pub(crate) fn encode_return_cookie(url: &str) -> String {
+    URL_SAFE_NO_PAD.encode(url.as_bytes())
+}
+
+pub(crate) fn decode_return_cookie(raw: &str, allowed_origins: &[String]) -> Option<ReturnApp> {
+    let bytes = URL_SAFE_NO_PAD.decode(raw).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    safe_return_to(&text, allowed_origins)
+}
 
 /// A local path to open after signing in, or [`DEFAULT_NEXT`]: one leading `/`,
 /// no `//` anywhere (so never another host), printable ASCII without `\`
@@ -191,6 +244,62 @@ mod tests {
             overlong.as_str(),
         ] {
             assert_eq!(safe_next(bad), DEFAULT_NEXT, "{bad:?} must fall back");
+        }
+    }
+
+    #[test]
+    fn return_to_allows_only_trusted_origins() {
+        let allowed = vec![
+            "https://5day4cast.com".to_owned(),
+            "https://www.example.org".to_owned(),
+            "http://127.0.0.1:9990".to_owned(),
+        ];
+        assert_eq!(
+            safe_return_to("https://5day4cast.com/competitions/42?tab=entry#pay", &allowed),
+            Some(ReturnApp {
+                url: "https://5day4cast.com/competitions/42?tab=entry#pay".to_owned(),
+                label: "5day4cast.com".to_owned(),
+            })
+        );
+        assert_eq!(
+            safe_return_to("https://www.example.org/", &allowed),
+            Some(ReturnApp {
+                url: "https://www.example.org/".to_owned(),
+                label: "example.org".to_owned(),
+            })
+        );
+        assert_eq!(
+            safe_return_to("http://127.0.0.1:9990/payouts", &allowed),
+            Some(ReturnApp {
+                url: "http://127.0.0.1:9990/payouts".to_owned(),
+                label: "127.0.0.1:9990".to_owned(),
+            })
+        );
+        let encoded = encode_return_cookie("https://5day4cast.com/payouts");
+        assert_eq!(
+            decode_return_cookie(&encoded, &allowed),
+            Some(ReturnApp {
+                url: "https://5day4cast.com/payouts".to_owned(),
+                label: "5day4cast.com".to_owned(),
+            })
+        );
+        assert_eq!(decode_return_cookie(&encoded, &[]), None);
+
+        let overlong = format!("https://5day4cast.com/{}", "a".repeat(MAX_NEXT_LEN));
+        for bad in [
+            "",
+            "/wallet",
+            "https://evil.example/phish",
+            "https://5day4cast.com.evil.example/",
+            "http://5day4cast.com/",
+            "https://5day4cast.com:8443/",
+            "https://user:pass@5day4cast.com/",
+            "javascript:alert(1)",
+            "https://5day4cast.com/\nSet-Cookie: x=1",
+            "https://5day4cast.com/with space",
+            overlong.as_str(),
+        ] {
+            assert_eq!(safe_return_to(bad, &allowed), None, "{bad:?} must be refused");
         }
     }
 

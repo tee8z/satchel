@@ -17,6 +17,7 @@ pub(super) struct Reply {
     pub(super) status: StatusCode,
     pub(super) location: Option<String>,
     pub(super) cookie: Option<String>,
+    pub(super) cookies: Vec<String>,
     pub(super) retry_after: Option<String>,
     pub(super) body: String,
 }
@@ -30,13 +31,20 @@ pub(super) async fn read(response: Response<Body>) -> Reply {
             .map(|value: &axum::http::HeaderValue| value.to_str().unwrap().to_owned())
     };
     let location = header(LOCATION);
-    let cookie = header(SET_COOKIE).map(|cookie| cookie.split(';').next().unwrap().to_owned());
+    let cookies: Vec<String> = response
+        .headers()
+        .get_all(SET_COOKIE)
+        .iter()
+        .map(|value| value.to_str().unwrap().split(';').next().unwrap().to_owned())
+        .collect();
+    let cookie = cookies.first().cloned();
     let retry_after = header(RETRY_AFTER);
     let body = to_bytes(response.into_body(), 1 << 22).await.unwrap();
     Reply {
         status,
         location,
         cookie,
+        cookies,
         retry_after,
         body: String::from_utf8(body.to_vec()).unwrap(),
     }

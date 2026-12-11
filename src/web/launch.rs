@@ -3,15 +3,16 @@
 
 use std::time::Duration;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, Uri};
 use axum::response::{IntoResponse, Response};
 use maud::{Markup, html};
+use serde::Deserialize;
 use url::form_urlencoded;
 
 use super::pages::{self, Ctx, SendValues};
 use super::user::shown;
-use super::{App, Reject, Shared, UserSession, redirect};
+use super::{App, Reject, Shared, UserSession, append_cookie, redirect};
 use crate::error::WalletError;
 use crate::lnd::DecodedInvoice;
 use crate::lnurl::{self, Destination};
@@ -68,15 +69,24 @@ fn invoice_details(decoded: &DecodedInvoice) -> Markup {
     }
 }
 
+#[derive(Deserialize)]
+pub(super) struct LaunchQuery {
+    #[serde(default)]
+    return_to: String,
+}
+
 pub(super) async fn lightning(
     State(app): State<Shared>,
     headers: HeaderMap,
     uri: Uri,
     Path(target): Path<String>,
+    Query(query): Query<LaunchQuery>,
 ) -> Result<Response, Reject> {
+    let explicit = (!query.return_to.is_empty()).then_some(query.return_to.as_str());
+    let (return_to, return_cookie) = app.return_to_for_page(explicit, &headers);
     let Some(session) = UserSession::from_headers(&app, &headers).await? else {
         let next: String = form_urlencoded::byte_serialize(uri.path().as_bytes()).collect();
-        return Ok(redirect(&format!("/login?next={next}")));
+        return Ok(append_cookie(redirect(&format!("/login?next={next}")), return_cookie));
     };
     let account_key = session.account.id.to_string();
     let prepared = if app.allow("launch", &account_key, app.rate.send_per_account_per_minute, MINUTE) {
@@ -96,15 +106,21 @@ pub(super) async fn lightning(
         details,
         ..SendValues::default()
     };
-    let send = pages::send_section(&session.csrf, &random_token(), &values, error.as_deref().map(Err));
+    let send = pages::send_section(
+        &session.csrf,
+        &random_token(),
+        &values,
+        error.as_deref().map(Err),
+        return_to.as_ref(),
+    );
     let balance = app.wallet.db.balance(session.account.id).await?;
     let page = pages::layout(
-        &Ctx::member(&app.wallet, &session),
+        &Ctx::member(&app.wallet, &session).with_return_to(return_to.as_ref()),
         "Send",
         html! {
             (pages::action_heading("Send", balance, session.account.frozen))
             (send)
         },
     );
-    Ok(page.into_response())
+    Ok(append_cookie(page.into_response(), return_cookie))
 }

@@ -1,10 +1,24 @@
-// Satchel: copy buttons, Nostr (NIP-07) login, the QR scanner on Send, and
-// the sign-up proof of work. Everything else is server-rendered; htmx handles
-// forms and status polling.
+// Satchel: copy buttons, Nostr (NIP-07) login, the QR scanner, return-to-app
+// handoff, and the sign-up proof of work. Everything else is server-rendered;
+// htmx handles forms and status polling.
 "use strict";
 
 document.addEventListener("click", (event) => {
   const target = event.target instanceof Element ? event.target : null;
+  const returnApp = target && target.closest("[data-return-app]");
+  if (returnApp && window.opener && !window.opener.closed) {
+    event.preventDefault();
+    try {
+      window.opener.focus();
+    } catch {
+      // Some browsers restrict cross-origin focus; closing the tab still returns.
+    }
+    window.close();
+    setTimeout(() => {
+      if (!window.closed) window.location.assign(returnApp.href);
+    }, 150);
+    return;
+  }
   const copy = target && target.closest("[data-copy]");
   if (copy) {
     copyText(copy);
@@ -16,7 +30,7 @@ document.addEventListener("click", (event) => {
     nostrAuth(nostr);
     return;
   }
-  const scan = target && target.closest("[data-scan]");
+  const scan = target && target.closest("[data-scan], [data-scan-launch]");
   if (scan) {
     startScan(scan);
     return;
@@ -253,12 +267,13 @@ document.addEventListener("input", (event) => {
   }, 300);
 });
 
-// QR scanning fills the Send field from the camera. It needs the browser's
-// BarcodeDetector (Chromium on Android, ChromeOS, and macOS); elsewhere the
-// Scan button stays hidden and people paste instead.
-const canScan =
-  "BarcodeDetector" in window && !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+// QR scanning opens a Lightning payment from the camera. Uses the browser's
+// native BarcodeDetector when available and lazy-loads the bundled jsQR decoder
+// otherwise (for iOS/iPadOS Safari and Firefox). CSS hides the controls on
+// desktop screens, where pasting or deep links are faster.
+const canScan = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
 let scanning = null;
+let jsQrPromise = null;
 
 function showScanners() {
   if (scanning && !scanning.view.isConnected) stopScan();
@@ -272,6 +287,64 @@ if (canScan) {
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) stopScan();
   });
+}
+
+function loadJsQr() {
+  if (typeof window.jsQR === "function") return Promise.resolve(window.jsQR);
+  if (jsQrPromise) return jsQrPromise;
+  const src = document.body && document.body.dataset.jsqrSrc;
+  if (!src) return Promise.reject(new Error("QR scanner could not be loaded."));
+  jsQrPromise = new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = src;
+    script.onload = () => {
+      if (typeof window.jsQR === "function") resolve(window.jsQR);
+      else reject(new Error("QR scanner could not be initialized."));
+    };
+    script.onerror = () => {
+      jsQrPromise = null;
+      reject(new Error("Could not load the QR scanner."));
+    };
+    document.head.append(script);
+  });
+  return jsQrPromise;
+}
+
+async function createQrDecoder() {
+  if ("BarcodeDetector" in window) {
+    try {
+      const formats = await window.BarcodeDetector.getSupportedFormats();
+      if (formats.includes("qr_code")) {
+        const detector = new window.BarcodeDetector({ formats: ["qr_code"] });
+        return async (video) => {
+          const codes = await detector.detect(video);
+          return codes.length ? codes[0].rawValue : null;
+        };
+      }
+    } catch {
+      // Fall back to jsQR if BarcodeDetector fails to initialize.
+    }
+  }
+  const jsQR = await loadJsQr();
+  const canvas = document.createElement("canvas");
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx) throw new Error("This browser cannot read camera frames.");
+  return async (video) => {
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    if (!vw || !vh) return null;
+    const scale = Math.min(1, 640 / Math.max(vw, vh));
+    const width = Math.max(1, Math.round(vw * scale));
+    const height = Math.max(1, Math.round(vh * scale));
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+    }
+    ctx.drawImage(video, 0, 0, width, height);
+    const frame = ctx.getImageData(0, 0, width, height);
+    const code = jsQR(frame.data, width, height, { inversionAttempts: "attemptBoth" });
+    return code ? code.data : null;
+  };
 }
 
 // What a QR code holds, as the Send field takes it: BIP21 URIs give their
@@ -295,7 +368,8 @@ async function startScan(button) {
   const view = box.querySelector("[data-scan-view]");
   const video = view.querySelector("video");
   const status = box.querySelector(".scan-status");
-  const field = document.getElementById(button.dataset.scan);
+  const launchPrefix = button.dataset.scanLaunch || "";
+  const field = button.dataset.scan ? document.getElementById(button.dataset.scan) : null;
   const say = (text) => {
     status.textContent = text;
     status.hidden = !text;
@@ -303,14 +377,19 @@ async function startScan(button) {
   stopScan();
   say("");
   button.disabled = true;
+  let acquiredStream = null;
   try {
-    const formats = await window.BarcodeDetector.getSupportedFormats();
-    if (!formats.includes("qr_code")) throw new Error("This browser cannot read QR codes.");
-    const detector = new window.BarcodeDetector({ formats: ["qr_code"] });
-    const stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: "environment" },
-      audio: false,
-    });
+    // Request camera access immediately inside the click gesture while the decoder prepares.
+    const streamPromise = navigator.mediaDevices
+      .getUserMedia({
+        video: { facingMode: { ideal: "environment" } },
+        audio: false,
+      })
+      .then((stream) => {
+        acquiredStream = stream;
+        return stream;
+      });
+    const [stream, decode] = await Promise.all([streamPromise, createQrDecoder()]);
     scanning = { stream, view, button };
     view.hidden = false;
     video.srcObject = stream;
@@ -319,15 +398,22 @@ async function startScan(button) {
     const look = async () => {
       if (!scanning || scanning.stream !== stream) return;
       try {
-        const codes = await detector.detect(video);
-        if (codes.length) {
-          const value = lightningText(codes[0].rawValue);
+        const raw = await decode(video);
+        if (raw) {
+          const value = lightningText(raw);
           if (value) {
-            field.value = value;
-            field.dispatchEvent(new Event("input", { bubbles: true }));
             stopScan();
-            say("Scanned. Check the details, then send.");
-            field.focus();
+            if (launchPrefix) {
+              say("Opening payment…");
+              window.location.assign(`${launchPrefix}${encodeURIComponent(value)}`);
+              return;
+            }
+            if (field) {
+              field.value = value;
+              field.dispatchEvent(new Event("input", { bubbles: true }));
+              say("Scanned. Check the details, then send.");
+              field.focus();
+            }
             return;
           }
           say("That QR code is not a Lightning invoice or address.");
@@ -339,6 +425,9 @@ async function startScan(button) {
     };
     look();
   } catch (error) {
+    if (acquiredStream && (!scanning || scanning.stream !== acquiredStream)) {
+      for (const track of acquiredStream.getTracks()) track.stop();
+    }
     stopScan();
     button.disabled = false;
     say(

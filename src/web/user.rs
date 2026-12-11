@@ -12,10 +12,13 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::pages::{self, Ctx, HandoffSignup, ReceiveState, SendValues, WalletView};
-use super::{App, ClientIp, Reject, Shared, UserSession, busy, check_csrf, is_htmx, redirect, redirect_with_cookie};
+use super::{
+    App, ClientIp, Reject, Shared, UserSession, append_cookie, busy, check_csrf, cookie, is_direct_open, is_htmx,
+    redirect, redirect_with_cookie,
+};
 use crate::auth;
 use crate::error::WalletError;
-use crate::handoff::{Purpose, safe_next, short_npub};
+use crate::handoff::{Purpose, ReturnApp, safe_next, short_npub};
 use crate::lnurl;
 use crate::metrics::inc;
 use crate::nostr;
@@ -45,10 +48,23 @@ fn msat_from_sats(input: &str) -> Option<u64> {
 }
 
 pub(super) async fn home(State(app): State<Shared>, headers: HeaderMap) -> Result<Response, Reject> {
+    let (return_to, mut return_cookie) = app.return_to_for_page(None, &headers);
+    let return_to = if return_cookie.is_none() && is_direct_open(&headers) {
+        if cookie(&headers, &app.return_cookie()).is_some() {
+            return_cookie = Some(app.clear_return_cookie());
+        }
+        None
+    } else {
+        return_to
+    };
     if UserSession::from_headers(&app, &headers).await?.is_some() {
-        return Ok(redirect("/wallet"));
+        return Ok(append_cookie(redirect("/wallet"), return_cookie));
     }
-    Ok(pages::landing(&Ctx::visitor(&app.wallet), &app.wallet.domain).into_response())
+    let ctx = Ctx::visitor(&app.wallet).with_return_to(return_to.as_ref());
+    Ok(append_cookie(
+        pages::landing(&ctx, &app.wallet.domain).into_response(),
+        return_cookie,
+    ))
 }
 
 pub(super) async fn signup_page(
@@ -57,10 +73,16 @@ pub(super) async fn signup_page(
     Query(query): Query<NextQuery>,
 ) -> Result<Response, Reject> {
     let next = safe_next(&query.next);
+    let explicit = (!query.return_to.is_empty()).then_some(query.return_to.as_str());
+    let (return_to, return_cookie) = app.return_to_for_page(explicit, &headers);
     if UserSession::from_headers(&app, &headers).await?.is_some() {
-        return Ok(redirect(&next));
+        return Ok(append_cookie(redirect(&next), return_cookie));
     }
-    Ok(pages::signup(&Ctx::visitor(&app.wallet), &app.wallet.domain, None, "", &next).into_response())
+    let ctx = Ctx::visitor(&app.wallet).with_return_to(return_to.as_ref());
+    Ok(append_cookie(
+        pages::signup(&ctx, &app.wallet.domain, None, "", &next).into_response(),
+        return_cookie,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -86,9 +108,11 @@ pub(super) struct SignupForm {
 pub(super) async fn signup(
     State(app): State<Shared>,
     ip: ClientIp,
+    headers: HeaderMap,
     Form(form): Form<SignupForm>,
 ) -> Result<Response, Reject> {
-    let ctx = Ctx::visitor(&app.wallet);
+    let return_to = app.return_to_from_cookie(&headers);
+    let ctx = Ctx::visitor(&app.wallet).with_return_to(return_to.as_ref());
     let pending = match form.handoff.as_str() {
         "" => None,
         token => match app.wallet.db.pending_handoff(token, Purpose::SignUp).await? {
@@ -205,6 +229,14 @@ fn taken(error: &sqlx::Error) -> bool {
 pub(super) struct NextQuery {
     #[serde(default)]
     next: String,
+    #[serde(default)]
+    return_to: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ReturnQuery {
+    #[serde(default)]
+    return_to: String,
 }
 
 pub(super) async fn login_page(
@@ -213,10 +245,16 @@ pub(super) async fn login_page(
     Query(query): Query<NextQuery>,
 ) -> Result<Response, Reject> {
     let next = safe_next(&query.next);
+    let explicit = (!query.return_to.is_empty()).then_some(query.return_to.as_str());
+    let (return_to, return_cookie) = app.return_to_for_page(explicit, &headers);
     if UserSession::from_headers(&app, &headers).await?.is_some() {
-        return Ok(redirect(&next));
+        return Ok(append_cookie(redirect(&next), return_cookie));
     }
-    Ok(pages::login(&Ctx::visitor(&app.wallet), None, "", &next).into_response())
+    let ctx = Ctx::visitor(&app.wallet).with_return_to(return_to.as_ref());
+    Ok(append_cookie(
+        pages::login(&ctx, None, "", &next).into_response(),
+        return_cookie,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -231,9 +269,11 @@ pub(super) struct LoginForm {
 pub(super) async fn login(
     State(app): State<Shared>,
     ip: ClientIp,
+    headers: HeaderMap,
     Form(form): Form<LoginForm>,
 ) -> Result<Response, Reject> {
-    let ctx = Ctx::visitor(&app.wallet);
+    let return_to = app.return_to_from_cookie(&headers);
+    let ctx = Ctx::visitor(&app.wallet).with_return_to(return_to.as_ref());
     let next = safe_next(&form.next);
     let retry = |message: &str| pages::login(&ctx, Some(message), &form.username, &next).into_response();
     let username = form.username.trim().to_ascii_lowercase();
@@ -279,7 +319,10 @@ pub(super) async fn logout(
 ) -> Result<Response, Reject> {
     check_csrf(&session.csrf, &form.csrf)?;
     app.wallet.db.delete_session(&session.token_hash).await?;
-    Ok(redirect_with_cookie("/", app.set_cookie(&app.session_cookie(), "", 0)))
+    Ok(append_cookie(
+        redirect_with_cookie("/", app.set_cookie(&app.session_cookie(), "", 0)),
+        Some(app.clear_return_cookie()),
+    ))
 }
 
 fn json_error(status: StatusCode, message: &str) -> Response {
@@ -424,7 +467,12 @@ fn faucet_amount(app: &App) -> i64 {
     i64::try_from(app.wallet.faucet.amount_msat).unwrap_or(i64::MAX)
 }
 
-async fn render_wallet(app: &App, session: &UserSession, sections: Sections) -> Result<Markup, Reject> {
+async fn render_wallet(
+    app: &App,
+    session: &UserSession,
+    sections: Sections,
+    return_to: Option<&ReturnApp>,
+) -> Result<Markup, Reject> {
     let wallet = &app.wallet;
     let account = &session.account;
     let balance = wallet.db.balance(account.id).await?;
@@ -444,7 +492,7 @@ async fn render_wallet(app: &App, session: &UserSession, sections: Sections) -> 
     });
     let send = sections
         .send
-        .unwrap_or_else(|| pages::send_section(csrf, &random_token(), &SendValues::default(), None));
+        .unwrap_or_else(|| pages::send_section(csrf, &random_token(), &SendValues::default(), None, return_to));
     let faucet_open = sections.faucet.is_some();
     let faucet = wallet.faucet.enabled.then(|| {
         sections
@@ -463,7 +511,10 @@ async fn render_wallet(app: &App, session: &UserSession, sections: Sections) -> 
         faucet,
         faucet_open,
     };
-    Ok(pages::wallet(&Ctx::member(wallet, session), &page))
+    Ok(pages::wallet(
+        &Ctx::member(wallet, session).with_return_to(return_to),
+        &page,
+    ))
 }
 
 /// The fragment for htmx (with fresh balance and history when money moved),
@@ -475,6 +526,7 @@ async fn respond(
     section: Markup,
     view: WalletView,
     money_moved: bool,
+    return_to: Option<&ReturnApp>,
 ) -> Result<Response, Reject> {
     if !is_htmx(headers) {
         let mut sections = Sections {
@@ -486,7 +538,7 @@ async fn respond(
             WalletView::Send => sections.send = Some(section),
             WalletView::Receive => sections.receive = Some(section),
         }
-        return Ok(render_wallet(app, session, sections).await?.into_response());
+        return Ok(render_wallet(app, session, sections, return_to).await?.into_response());
     }
     if money_moved {
         return Ok(with_updates(app, session, section, view == WalletView::Home)
@@ -512,13 +564,34 @@ async fn with_updates(
     })
 }
 
-pub(super) async fn wallet_page(State(app): State<Shared>, session: UserSession) -> Result<Response, Reject> {
-    Ok(render_wallet(&app, &session, Sections::default())
+pub(super) async fn wallet_page(
+    State(app): State<Shared>,
+    session: UserSession,
+    headers: HeaderMap,
+    Query(query): Query<ReturnQuery>,
+) -> Result<Response, Reject> {
+    let explicit = (!query.return_to.is_empty()).then_some(query.return_to.as_str());
+    let (return_to, mut return_cookie) = app.return_to_for_page(explicit, &headers);
+    let return_to = if return_cookie.is_none() && is_direct_open(&headers) {
+        if cookie(&headers, &app.return_cookie()).is_some() {
+            return_cookie = Some(app.clear_return_cookie());
+        }
+        None
+    } else {
+        return_to
+    };
+    let page = render_wallet(&app, &session, Sections::default(), return_to.as_ref())
         .await?
-        .into_response())
+        .into_response();
+    Ok(append_cookie(page, return_cookie))
 }
 
-pub(super) async fn send_page(State(app): State<Shared>, session: UserSession) -> Result<Response, Reject> {
+pub(super) async fn send_page(
+    State(app): State<Shared>,
+    session: UserSession,
+    headers: HeaderMap,
+) -> Result<Response, Reject> {
+    let return_to = app.return_to_from_cookie(&headers);
     Ok(render_wallet(
         &app,
         &session,
@@ -526,12 +599,18 @@ pub(super) async fn send_page(State(app): State<Shared>, session: UserSession) -
             view: WalletView::Send,
             ..Sections::default()
         },
+        return_to.as_ref(),
     )
     .await?
     .into_response())
 }
 
-pub(super) async fn receive_page(State(app): State<Shared>, session: UserSession) -> Result<Response, Reject> {
+pub(super) async fn receive_page(
+    State(app): State<Shared>,
+    session: UserSession,
+    headers: HeaderMap,
+) -> Result<Response, Reject> {
+    let return_to = app.return_to_from_cookie(&headers);
     Ok(render_wallet(
         &app,
         &session,
@@ -539,6 +618,7 @@ pub(super) async fn receive_page(State(app): State<Shared>, session: UserSession
             view: WalletView::Receive,
             ..Sections::default()
         },
+        return_to.as_ref(),
     )
     .await?
     .into_response())
@@ -580,7 +660,17 @@ pub(super) async fn receive(
             },
         ),
     };
-    respond(&app, &session, &headers, section, WalletView::Receive, false).await
+    let return_to = app.return_to_from_cookie(&headers);
+    respond(
+        &app,
+        &session,
+        &headers,
+        section,
+        WalletView::Receive,
+        false,
+        return_to.as_ref(),
+    )
+    .await
 }
 
 pub(super) async fn invoice_status(
@@ -713,12 +803,28 @@ pub(super) async fn review_send(
             )
             .await
     };
+    let return_to = app.return_to_from_cookie(&headers);
     let values = form.values();
     let section = match result {
         Ok(preview) => pages::send_review(&session.csrf, &form.key, &values, &preview, &app.wallet.network_name),
-        Err(error) => pages::send_section(&session.csrf, &form.key, &values, Some(Err(&shown(&error)))),
+        Err(error) => pages::send_section(
+            &session.csrf,
+            &form.key,
+            &values,
+            Some(Err(&shown(&error))),
+            return_to.as_ref(),
+        ),
     };
-    respond(&app, &session, &headers, section, WalletView::Send, false).await
+    respond(
+        &app,
+        &session,
+        &headers,
+        section,
+        WalletView::Send,
+        false,
+        return_to.as_ref(),
+    )
+    .await
 }
 
 pub(super) async fn edit_send(
@@ -738,8 +844,24 @@ pub(super) async fn edit_send(
     } else {
         Some("Too many payment checks. Wait a minute.".to_owned())
     };
-    let section = pages::send_section(&session.csrf, &form.key, &form.values(), error.as_deref().map(Err));
-    respond(&app, &session, &headers, section, WalletView::Send, false).await
+    let return_to = app.return_to_from_cookie(&headers);
+    let section = pages::send_section(
+        &session.csrf,
+        &form.key,
+        &form.values(),
+        error.as_deref().map(Err),
+        return_to.as_ref(),
+    );
+    respond(
+        &app,
+        &session,
+        &headers,
+        section,
+        WalletView::Send,
+        false,
+        return_to.as_ref(),
+    )
+    .await
 }
 
 pub(super) async fn send(
@@ -765,6 +887,7 @@ pub(super) async fn send(
         };
         app.wallet.pay(&session.account, request).await
     };
+    let return_to = app.return_to_from_cookie(&headers);
     // Every answer gets a fresh request key; errors keep what was typed.
     let section = match &result {
         Ok(payment) => pages::send_section(
@@ -772,17 +895,33 @@ pub(super) async fn send(
             &random_token(),
             &SendValues::default(),
             Some(Ok(payment)),
+            return_to.as_ref(),
         ),
         Err(error) => {
             if app.allow("decode", &account_key, app.rate.send_per_account_per_minute, MINUTE) {
                 let _ = form.load_invoice(&app).await;
             }
             let values = form.values();
-            pages::send_section(&session.csrf, &random_token(), &values, Some(Err(&shown(error))))
+            pages::send_section(
+                &session.csrf,
+                &random_token(),
+                &values,
+                Some(Err(&shown(error))),
+                return_to.as_ref(),
+            )
         }
     };
     let moved = result.as_ref().is_ok_and(|payment| payment.status != "pending");
-    respond(&app, &session, &headers, section, WalletView::Send, moved).await
+    respond(
+        &app,
+        &session,
+        &headers,
+        section,
+        WalletView::Send,
+        moved,
+        return_to.as_ref(),
+    )
+    .await
 }
 
 pub(super) async fn payment_status(
@@ -823,10 +962,25 @@ pub(super) async fn faucet(
         Ok(payment) => pages::faucet_section(&session.csrf, &random_token(), amount, Some(Ok(payment))),
         Err(error) => pages::faucet_section(&session.csrf, &random_token(), amount, Some(Err(&shown(error)))),
     };
-    respond(&app, &session, &headers, section, WalletView::Home, result.is_ok()).await
+    let return_to = app.return_to_from_cookie(&headers);
+    respond(
+        &app,
+        &session,
+        &headers,
+        section,
+        WalletView::Home,
+        result.is_ok(),
+        return_to.as_ref(),
+    )
+    .await
 }
 
-fn render_settings(app: &App, session: &UserSession, message: Option<Result<&str, &str>>) -> Markup {
+fn render_settings(
+    app: &App,
+    session: &UserSession,
+    message: Option<Result<&str, &str>>,
+    return_to: Option<&ReturnApp>,
+) -> Markup {
     let account = &session.account;
     let address = app.wallet.address(&account.username);
     let npub = account.nostr_pubkey.as_deref().map(nostr::npub);
@@ -838,11 +992,12 @@ fn render_settings(app: &App, session: &UserSession, message: Option<Result<&str
         csrf: &session.csrf,
         message,
     };
-    pages::settings(&Ctx::member(&app.wallet, session), &page)
+    pages::settings(&Ctx::member(&app.wallet, session).with_return_to(return_to), &page)
 }
 
-pub(super) async fn settings_page(State(app): State<Shared>, session: UserSession) -> Response {
-    render_settings(&app, &session, None).into_response()
+pub(super) async fn settings_page(State(app): State<Shared>, session: UserSession, headers: HeaderMap) -> Response {
+    let return_to = app.return_to_from_cookie(&headers);
+    render_settings(&app, &session, None, return_to.as_ref()).into_response()
 }
 
 #[derive(Deserialize)]
@@ -857,11 +1012,14 @@ pub(super) struct PasswordForm {
 pub(super) async fn change_password(
     State(app): State<Shared>,
     mut session: UserSession,
+    headers: HeaderMap,
     Form(form): Form<PasswordForm>,
 ) -> Result<Response, Reject> {
     check_csrf(&session.csrf, &form.csrf)?;
-    let refuse =
-        |session: &UserSession, message: &str| render_settings(&app, session, Some(Err(message))).into_response();
+    let return_to = app.return_to_from_cookie(&headers);
+    let refuse = |session: &UserSession, message: &str| {
+        render_settings(&app, session, Some(Err(message)), return_to.as_ref()).into_response()
+    };
     if let Err(message) = auth::check_new_password(&form.new, &form.confirm) {
         return Ok(refuse(&session, message));
     }
@@ -902,6 +1060,7 @@ pub(super) async fn change_password(
         &app,
         &session,
         Some(Ok("Password saved. Other sessions were signed out.")),
+        return_to.as_ref(),
     )
     .into_response())
 }
@@ -909,13 +1068,19 @@ pub(super) async fn change_password(
 pub(super) async fn unlink_nostr(
     State(app): State<Shared>,
     session: UserSession,
+    headers: HeaderMap,
     Form(form): Form<CsrfForm>,
 ) -> Result<Response, Reject> {
     check_csrf(&session.csrf, &form.csrf)?;
     if session.account.password_hash.is_none() {
-        return Ok(
-            render_settings(&app, &session, Some(Err("Set a password before unlinking Nostr."))).into_response(),
-        );
+        let return_to = app.return_to_from_cookie(&headers);
+        return Ok(render_settings(
+            &app,
+            &session,
+            Some(Err("Set a password before unlinking Nostr.")),
+            return_to.as_ref(),
+        )
+        .into_response());
     }
     app.wallet.db.set_nostr(session.account.id, None).await?;
     Ok(redirect("/settings"))

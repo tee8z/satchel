@@ -16,7 +16,7 @@ use maud::{Markup, html};
 use serde::Deserialize;
 
 use super::pages::{self, Ctx, HandoffSignup};
-use super::{App, ClientIp, Reject, Shared, UserSession, cookie, redirect, redirect_with_cookie};
+use super::{App, ClientIp, Reject, Shared, UserSession, append_cookie, cookie, redirect, redirect_with_cookie};
 use crate::auth;
 use crate::db::Account;
 use crate::handoff::{PENDING_TTL_SECS, Pending, Purpose, safe_next, short_npub};
@@ -87,6 +87,8 @@ pub(super) struct HandoffForm {
     event: String,
     #[serde(default)]
     next: String,
+    #[serde(default)]
+    return_to: String,
 }
 
 /// Checks a handoff, then continues to sign-in (a key with a wallet) or to the
@@ -97,7 +99,9 @@ pub(super) async fn start(
     headers: HeaderMap,
     Form(form): Form<HandoffForm>,
 ) -> Result<Response, Reject> {
-    let ctx = Ctx::visitor(&app.wallet);
+    let explicit = (!form.return_to.is_empty()).then_some(form.return_to.as_str());
+    let (return_to, return_cookie) = app.return_to_for_page(explicit, &headers);
+    let ctx = Ctx::visitor(&app.wallet).with_return_to(return_to.as_ref());
     if !app.allow("handoff", &ip.key(), app.rate.login_per_ip_per_minute, MINUTE) {
         return Ok(refused(
             &ctx,
@@ -135,7 +139,7 @@ pub(super) async fn start(
     // cross-site POST may omit its SameSite cookie; the GET redirect restores
     // it, or asks for login while keeping the payment request in `next`.
     if next.starts_with("/launch/lightning/") {
-        return Ok(redirect(&next));
+        return Ok(append_cookie(redirect(&next), return_cookie));
     }
     let db = &app.wallet.db;
     match db.account_by_nostr(&pubkey).await? {
@@ -146,7 +150,7 @@ pub(super) async fn start(
                 .create_pending_handoff(Purpose::SignIn, &pubkey, &next, trusted)
                 .await?;
             let cookie = app.set_cookie(&app.handoff_cookie(), &token, PENDING_TTL_SECS);
-            Ok(redirect_with_cookie(CONTINUE, cookie))
+            Ok(append_cookie(redirect_with_cookie(CONTINUE, cookie), return_cookie))
         }
         None => {
             // No wallet uses the key yet: offer one through the regular sign-up form.
@@ -159,7 +163,10 @@ pub(super) async fn start(
                 token: &token,
                 npub: &npub,
             };
-            Ok(pages::signup_with(&ctx, &app.wallet.domain, None, &username, Some(&page), &next).into_response())
+            Ok(append_cookie(
+                pages::signup_with(&ctx, &app.wallet.domain, None, &username, Some(&page), &next).into_response(),
+                return_cookie,
+            ))
         }
     }
 }
@@ -187,7 +194,8 @@ async fn signin_account(app: &App, pending: &Pending, ctx: &Ctx<'_>) -> Result<R
 /// cookies are visible. A trusted app's handoff signs in straight away when
 /// the browser is signed out or already in that wallet; anything else asks.
 pub(super) async fn resume(State(app): State<Shared>, headers: HeaderMap) -> Result<Response, Reject> {
-    let visitor = Ctx::visitor(&app.wallet);
+    let return_to = app.return_to_from_cookie(&headers);
+    let visitor = Ctx::visitor(&app.wallet).with_return_to(return_to.as_ref());
     let Some(token) = cookie(&headers, &app.handoff_cookie()) else {
         return Ok(expired(&visitor));
     };
@@ -213,7 +221,7 @@ pub(super) async fn resume(State(app): State<Shared>, headers: HeaderMap) -> Res
         return finish(&app, &account, session.as_ref(), &pending.next).await;
     }
     let ctx = match &session {
-        Some(session) => Ctx::member(&app.wallet, session),
+        Some(session) => Ctx::member(&app.wallet, session).with_return_to(return_to.as_ref()),
         None => visitor,
     };
     Ok(confirmation(&ctx, &app, &account, &token, session.as_ref()).into_response())
@@ -262,7 +270,8 @@ pub(super) async fn confirm(
     headers: HeaderMap,
     Form(form): Form<ConfirmForm>,
 ) -> Result<Response, Reject> {
-    let visitor = Ctx::visitor(&app.wallet);
+    let return_to = app.return_to_from_cookie(&headers);
+    let visitor = Ctx::visitor(&app.wallet).with_return_to(return_to.as_ref());
     let Some(pending) = app.wallet.db.take_pending_handoff(&form.token, Purpose::SignIn).await? else {
         return Ok(without_handoff_cookie(&app, expired(&visitor)));
     };
