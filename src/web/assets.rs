@@ -28,7 +28,7 @@ fn asset(name: &'static str, content_type: &'static str, body: &'static [u8]) ->
     }
 }
 
-static ASSETS: LazyLock<[Asset; 5]> = LazyLock::new(|| {
+static ASSETS: LazyLock<[Asset; 6]> = LazyLock::new(|| {
     [
         asset(
             "app.css",
@@ -44,6 +44,11 @@ static ASSETS: LazyLock<[Asset; 5]> = LazyLock::new(|| {
             "htmx.min.js",
             "text/javascript; charset=utf-8",
             include_bytes!("../../assets/vendor/htmx/4.0.0/htmx.min.js"),
+        ),
+        asset(
+            "jsQR.js",
+            "text/javascript; charset=utf-8",
+            include_bytes!("../../assets/vendor/jsqr/1.4.0/jsQR.js"),
         ),
         asset(
             "pow-worker.js",
@@ -119,6 +124,8 @@ mod tests {
     fn urls_carry_a_content_hash() {
         let css = url("app.css");
         assert!(css.starts_with("/assets/app.") && css.ends_with(".css") && css.len() > "/assets/app..css".len());
+        let jsqr = url("jsQR.js");
+        assert!(jsqr.starts_with("/assets/jsQR.") && jsqr.ends_with(".js") && jsqr.len() > "/assets/jsQR..js".len());
         assert_eq!(url("missing.css"), "/");
     }
 

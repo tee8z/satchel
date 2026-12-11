@@ -27,7 +27,7 @@ use anyhow::{Context, Result};
 use axum::extract::{ConnectInfo, FromRequestParts, Request, State};
 use axum::http::header::{
     ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST, LOCATION, ORIGIN,
-    REFERRER_POLICY, SET_COOKIE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+    REFERER, REFERRER_POLICY, SET_COOKIE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use axum::http::request::Parts;
 use axum::http::{Extensions, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
@@ -41,6 +41,7 @@ use crate::auth;
 use crate::blocklist::Blocklist;
 use crate::config::{Config, RateLimits, public_origin};
 use crate::db::Account;
+use crate::handoff::{RETURN_TO_TTL_SECS, ReturnApp, decode_return_cookie, encode_return_cookie, safe_return_to};
 use crate::nostr::Challenges;
 use crate::password_work::{PasswordWork, WorkError};
 use crate::pow::Pow;
@@ -163,6 +164,54 @@ impl App {
 
     pub(crate) fn admin_cookie(&self) -> String {
         self.cookie_name("operator")
+    }
+
+    pub(crate) fn return_cookie(&self) -> String {
+        self.cookie_name("return_to")
+    }
+
+    pub(crate) fn set_return_cookie(&self, url: &str) -> HeaderValue {
+        let encoded = encode_return_cookie(url);
+        self.set_cookie(&self.return_cookie(), &encoded, RETURN_TO_TTL_SECS)
+    }
+
+    pub(crate) fn clear_return_cookie(&self) -> HeaderValue {
+        self.set_cookie(&self.return_cookie(), "", 0)
+    }
+
+    /// Resolves a calling app's return URL from an explicit `return_to` value,
+    /// falling back to the `Referer` or `Origin` header, always checked against
+    /// `server.handoff_origins`.
+    pub(crate) fn resolve_return_to(&self, explicit: Option<&str>, headers: &HeaderMap) -> Option<ReturnApp> {
+        let candidates = [
+            explicit,
+            headers.get(REFERER).and_then(|value| value.to_str().ok()),
+            headers.get(ORIGIN).and_then(|value| value.to_str().ok()),
+        ];
+        candidates
+            .into_iter()
+            .flatten()
+            .find_map(|raw| safe_return_to(raw, &self.handoff_origins))
+    }
+
+    /// Reads the stored return link from the browser's cookie, re-validated
+    /// against the current `server.handoff_origins`.
+    pub(crate) fn return_to_from_cookie(&self, headers: &HeaderMap) -> Option<ReturnApp> {
+        let raw = cookie(headers, &self.return_cookie())?;
+        decode_return_cookie(&raw, &self.handoff_origins)
+    }
+
+    /// Returns the return link for a request and any `Set-Cookie` needed to store it.
+    pub(crate) fn return_to_for_page(
+        &self,
+        explicit: Option<&str>,
+        headers: &HeaderMap,
+    ) -> (Option<ReturnApp>, Option<HeaderValue>) {
+        if let Some(return_to) = self.resolve_return_to(explicit, headers) {
+            let cookie = self.set_return_cookie(&return_to.url);
+            return (Some(return_to), Some(cookie));
+        }
+        (self.return_to_from_cookie(headers), None)
     }
 
     pub(crate) fn set_cookie(&self, name: &str, value: &str, max_age_secs: i64) -> HeaderValue {
@@ -421,6 +470,18 @@ pub(crate) fn redirect_with_cookie(to: &str, cookie: HeaderValue) -> Response {
     let mut response = redirect(to);
     response.headers_mut().insert(SET_COOKIE, cookie);
     response
+}
+
+pub(crate) fn append_cookie(mut response: Response, cookie: Option<HeaderValue>) -> Response {
+    if let Some(cookie) = cookie {
+        response.headers_mut().append(SET_COOKIE, cookie);
+    }
+    response
+}
+
+/// Whether the user opened the page directly (bookmark, typed URL, or home-screen PWA launch).
+pub(crate) fn is_direct_open(headers: &HeaderMap) -> bool {
+    headers.get("sec-fetch-site").and_then(|value| value.to_str().ok()) == Some("none")
 }
 
 pub(crate) fn is_htmx(headers: &HeaderMap) -> bool {

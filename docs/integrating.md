@@ -99,6 +99,26 @@ authentication. It must be a local path:
 Anything else is replaced by `/wallet`. A deep link such as
 `/launch/lightning/lntbs1…` is a valid `next`.
 
+### `return_to`
+
+Trusted apps (origins listed in `server.handoff_origins`) can pass a `return_to`
+URL so Satchel shows a **Return to \<host\>** link in the top bar and on the
+payment-complete screen — useful on phones and installed PWAs where closing a
+tab is not available.
+
+- On direct links (`/launch/lightning/{target}` or `/wallet`): pass
+  `?return_to=<encoded-url>`.
+- On handoff sign-in (`POST /auth/nostr/handoff`): include a hidden `return_to`
+  field alongside `event` and `next`.
+- If `return_to` is omitted, Satchel falls back to the request's `Referer` or
+  `Origin` header when it matches `handoff_origins`.
+
+URLs whose origin is not in `server.handoff_origins` are ignored. When Satchel
+was opened in a popup tab via `window.open`, selecting **Return to \<host\>**
+closes the tab to bring the original page back into focus, falling back to
+navigating to `return_to` when closing is unavailable (such as in a standalone
+PWA).
+
 ## 2. Handoff sign-in ("Open Satchel")
 
 Your page holds the user's Nostr key, either through a NIP-07 signer
@@ -138,10 +158,11 @@ Apps can also use a direct payment link without signing an event.
 Send a top-level `POST` (`application/x-www-form-urlencoded`) to
 `SATCHEL/auth/nostr/handoff` with these fields:
 
-| Field   | Value                                                                 |
-| ------- | --------------------------------------------------------------------- |
-| `event` | the signed event as JSON                                              |
-| `next`  | optional local path to open afterwards, such as a deep link (default `/wallet`) |
+| Field       | Value                                                                 |
+| ----------- | --------------------------------------------------------------------- |
+| `event`     | the signed event as JSON                                              |
+| `next`      | optional local path to open afterwards, such as a deep link (default `/wallet`) |
+| `return_to` | optional full URL on a trusted `handoff_origins` origin to return to afterwards |
 
 Use a real form submission, not `fetch`. The browser has to navigate to
 Satchel so that Satchel can set its own cookies.

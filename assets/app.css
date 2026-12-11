@@ -108,6 +108,7 @@ a:hover {
 }
 
 header.top,
+.return-bar,
 main,
 footer {
   width: 100%;
@@ -694,6 +695,14 @@ header.top nav a[aria-current="page"] { color: var(--ink); }
 /* The overview links to focused pages; forms are absent from the home view. */
 .wallet-actions { display: grid; grid-template-columns: 1fr 1fr; gap: .75rem; margin-bottom: 1.25rem; }
 .wallet-actions .button { margin: 0; }
+.scan-home { margin: -.5rem 0 1.25rem; }
+.scan-home .scan-trigger { width: 100%; margin-top: 0; }
+.return-bar { margin-top: -.5rem; margin-bottom: .75rem; }
+.return-link { display: inline-flex; align-items: center; gap: .45rem; min-height: 2.75rem; padding: .35rem .85rem; border: 1px solid #75613e; border-radius: 999px; background: var(--accent-soft); color: var(--warn-ink); font-size: .85rem; font-weight: 600; text-decoration: none; }
+.return-link:hover { border-color: var(--accent); color: var(--accent-hover); }
+.return-link .ui-icon { transform: rotate(180deg); }
+.payment-done-actions { display: flex; flex-direction: column; gap: .75rem; margin-top: 1rem; }
+.payment-done-actions .button { width: 100%; margin: 0; }
 .back-link { display: inline-flex; align-items: center; gap: .45rem; min-height: 2.75rem; margin-bottom: .25rem; font-size: .9rem; text-decoration: none; }
 .back-link .ui-icon { transform: rotate(180deg); }
 .action-balance { color: var(--muted); font-size: .9rem; margin: -.25rem 0 1.25rem; }
@@ -730,7 +739,13 @@ footer a { display: inline-block; margin-top: .75rem; min-height: 2.75rem; }
 .hero-actions { margin-top: 2rem; }
 .hero-actions .button { width: 100%; margin: 0 0 .75rem; }
 .hero-actions p { text-align: center; font-size: .8rem; margin: .5rem 0 0; }
-.operator-page main, .operator-page header.top, .operator-page footer { max-width: 60rem; }
+.operator-page main, .operator-page header.top, .operator-page .return-bar, .operator-page footer { max-width: 60rem; }
+/* QR scanning is for phone and tablet screens; desktop screens paste or follow deep links. */
+@media (min-width: 64.0625rem) and (hover: hover) and (pointer: fine) {
+  [data-scanner] {
+    display: none !important;
+  }
+}
 @media (max-width: 25rem) {
   .card { padding: 1.15rem; }
   header.top nav { gap: .65rem; }

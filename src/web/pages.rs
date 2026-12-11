@@ -8,6 +8,7 @@ use super::assets;
 use super::protect::pow_fields;
 use crate::APP_NAME;
 use crate::db::{AccountSummary, Totals};
+use crate::handoff::ReturnApp;
 use crate::ledger::{Invoice, Payment};
 use crate::lnd::NodeBalances;
 use crate::qr;
@@ -23,6 +24,9 @@ fn icon(name: &str) -> Markup {
         "arrow-right" => "M5 12h14m-6-6 6 6-6 6",
         "send" => "M6 18 18 6M6 6h12v12",
         "receive" => "M18 6 6 18M6 6v12h12",
+        "scan" => {
+            "M3 7V5a2 2 0 0 1 2-2h2m10 0h2a2 2 0 0 1 2 2v2m0 10v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2M7 12h10"
+        }
         _ => "M3 12h4l3-8 4 16 3-8h4",
     };
     html! {
@@ -43,6 +47,7 @@ pub(crate) struct Ctx<'a> {
     pub(crate) network: &'a str,
     pub(crate) recovery_url: Option<&'a str>,
     pub(crate) nav: Nav<'a>,
+    pub(crate) return_to: Option<&'a ReturnApp>,
 }
 
 impl<'a> Ctx<'a> {
@@ -51,6 +56,7 @@ impl<'a> Ctx<'a> {
             network: &wallet.network_name,
             recovery_url: wallet.recovery_url.as_deref(),
             nav: Nav::Visitor,
+            return_to: None,
         }
     }
 
@@ -62,6 +68,7 @@ impl<'a> Ctx<'a> {
                 username: &session.account.username,
                 csrf: &session.csrf,
             },
+            return_to: None,
         }
     }
 
@@ -70,7 +77,13 @@ impl<'a> Ctx<'a> {
             network: &wallet.network_name,
             recovery_url: wallet.recovery_url.as_deref(),
             nav: Nav::Operator { csrf },
+            return_to: None,
         }
+    }
+
+    pub(crate) fn with_return_to(mut self, return_to: Option<&'a ReturnApp>) -> Self {
+        self.return_to = return_to;
+        self
     }
 }
 
@@ -92,7 +105,8 @@ pub(crate) fn layout(ctx: &Ctx<'_>, title: &str, content: Markup) -> Markup {
                 script src=(assets::url("htmx.min.js")) defer {}
                 script src=(assets::url("app.js")) defer {}
             }
-            body class=(if matches!(ctx.nav, Nav::Operator { .. }) { "operator-page" } else { "wallet-site" }) {
+            body class=(if matches!(ctx.nav, Nav::Operator { .. }) { "operator-page" } else { "wallet-site" })
+                data-jsqr-src=(assets::url("jsQR.js")) {
                 a.skip-link href="#main" { "Skip to content" }
                 div.banner role="note" {
                     strong { "Test network only (" (ctx.network) ")." }
@@ -121,6 +135,13 @@ pub(crate) fn layout(ctx: &Ctx<'_>, title: &str, content: Markup) -> Markup {
                                     button.link type="submit" { "Log out" }
                                 }
                             }
+                        }
+                    }
+                }
+                @if let Some(return_to) = ctx.return_to {
+                    div.return-bar {
+                        a.return-link href=(return_to.url) data-return-app {
+                            (icon("arrow-right")) "Return to " (return_to.label)
                         }
                     }
                 }
@@ -422,6 +443,7 @@ pub(crate) fn send_section(
     key: &str,
     values: &SendValues<'_>,
     result: Option<Result<&Payment, &str>>,
+    return_to: Option<&ReturnApp>,
 ) -> Markup {
     if let Some(Ok(payment)) = result {
         return html! {
@@ -429,7 +451,14 @@ pub(crate) fn send_section(
                 p.eyebrow { "Your payment" }
                 h2.review-amount { (format_msat(payment.amount_msat)) " " span { "sats" } }
                 (payment_status(payment))
-                a.button.secondary href="/wallet" { "Back to wallet" }
+                div.payment-done-actions {
+                    @if let Some(ret) = return_to {
+                        a.button href=(ret.url) data-return-app {
+                            "Return to " (ret.label) (icon("arrow-right"))
+                        }
+                    }
+                    a.button.secondary href="/wallet" { "Back to wallet" }
+                }
             }
         };
     }
@@ -506,12 +535,30 @@ pub(crate) fn send_review(
     }
 }
 
-/// A camera QR scanner that fills the field `target`. It stays hidden unless
-/// app.js finds `BarcodeDetector` and a camera.
+/// A camera QR scanner that fills the field `target`. Shown on phone/tablet
+/// screens when `app.js` finds camera support (using `BarcodeDetector` or the
+/// bundled `jsQR` fallback).
 fn scanner(target: &str) -> Markup {
     html! {
         div.scan hidden data-scanner {
-            button.secondary type="button" data-scan=(target) { "Scan a QR code" }
+            button.secondary type="button" data-scan=(target) { (icon("scan")) "Scan a QR code" }
+            div hidden data-scan-view {
+                video.qr playsinline muted aria-label="Camera preview" {}
+                button.secondary type="button" data-scan-stop { "Stop scanning" }
+            }
+            p.muted.scan-status role="status" hidden {}
+        }
+    }
+}
+
+/// A camera QR scanner on the wallet home screen that opens the scanned
+/// Lightning invoice, address, or LNURL directly on the Send page.
+fn home_scanner() -> Markup {
+    html! {
+        div.scan.scan-home hidden data-scanner {
+            button.secondary.scan-trigger type="button" data-scan-launch="/launch/lightning/" {
+                (icon("scan")) "Scan QR code"
+            }
             div hidden data-scan-view {
                 video.qr playsinline muted aria-label="Camera preview" {}
                 button.secondary type="button" data-scan-stop { "Stop scanning" }
@@ -653,6 +700,7 @@ pub(crate) fn wallet(ctx: &Ctx<'_>, page: &WalletPage<'_>) -> Markup {
                             a.button href="/wallet/send" { (icon("send")) "Send" }
                             a.button.secondary href="/wallet/receive" { (icon("receive")) "Receive" }
                         }
+                        (home_scanner())
                         (wallet_address(page.address, page.lnurl, false))
                     }
                     (history(page.history, false))

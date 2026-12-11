@@ -429,7 +429,14 @@ async fn a_new_key_creates_a_wallet_through_the_sign_up_form() {
     );
     assert!(!page.body.contains("name=\"password\""), "no password needed");
     assert!(!page.body.contains(&event.pubkey), "the form never carries the key");
-    assert!(page.cookie.is_none());
+    assert!(
+        !page
+            .cookies
+            .iter()
+            .any(|c| c.starts_with("__Host-session=") || c.starts_with("__Host-handoff=")),
+        "sign-up form does not set a session or handoff cookie"
+    );
+    assert!(page.cookies.iter().any(|c| c.starts_with("__Host-return_to=")));
     let token = field(&page.body, "handoff");
 
     // Another site cannot submit it, and a made-up token does nothing.
@@ -626,8 +633,12 @@ async fn payment_handoffs_keep_the_current_wallet_or_offer_login_with_the_invoic
         let started = hand_off(&h, &handoff_event(secret, now(), None), &next, Some(APP)).await;
         assert_eq!(started.location.as_deref(), Some(next.as_str()));
         assert!(
-            started.cookie.is_none(),
+            !started.cookies.iter().any(|c| c.starts_with("__Host-session=")),
             "a payment handoff must not replace the session"
+        );
+        assert!(
+            started.cookies.iter().any(|c| c.starts_with("__Host-return_to=")),
+            "a trusted payment handoff remembers how to return to the calling app"
         );
         let page = get(&h.app, &next, Some(&cookie)).await;
         assert_eq!(page.status, StatusCode::OK);
@@ -680,4 +691,158 @@ async fn choosing_signup_keeps_the_invoice_through_validation_and_creation() {
     let loaded = get(&h.app, &next, created.cookie.as_deref()).await;
     assert!(loaded.body.contains(&bolt11));
     assert!(h.lnd.lock().sends.is_empty());
+}
+
+#[tokio::test]
+async fn return_to_survives_deep_link_login_payment_and_clears_on_direct_open_or_logout() {
+    let h = trusted().await;
+    let alice = password_account(&h, "alice").await;
+    h.fund(&alice, 10_000).await;
+    let (bolt11, _) = h.lnd.external_invoice(2_000_000, None);
+    let return_url = format!("{APP}/competitions/42");
+    let launch_path = format!("/launch/lightning/{bolt11}?return_to={}", encode(&return_url));
+
+    // Signed out: redirect to /login preserves return_to in its cookie.
+    let bounced = get(&h.app, &launch_path, None).await;
+    assert_eq!(bounced.status, StatusCode::SEE_OTHER);
+    let return_cookie = bounced
+        .cookies
+        .iter()
+        .find(|cookie| cookie.starts_with("__Host-return_to="))
+        .expect("trusted return_to sets cookie")
+        .clone();
+
+    let login_page = get(&h.app, bounced.location.as_deref().unwrap(), Some(&return_cookie)).await;
+    assert!(login_page.body.contains(&format!("href=\"{return_url}\"")));
+    assert!(login_page.body.contains("Return to app.example.org"));
+
+    let session = session_for(&h, &alice).await;
+    let cookies = format!("{session}; {return_cookie}");
+    let send_page = get(&h.app, &format!("/launch/lightning/{bolt11}"), Some(&cookies)).await;
+    assert_eq!(send_page.status, StatusCode::OK);
+    assert!(send_page.body.contains("data-return-app"));
+    assert!(send_page.body.contains(&format!("href=\"{return_url}\"")));
+
+    // Complete payment via htmx: receipt card includes the primary Return button.
+    let csrf = field(&send_page.body, "csrf");
+    let key = field(&send_page.body, "key");
+    let review_form = form_urlencoded::Serializer::new(String::new())
+        .append_pair("csrf", &csrf)
+        .append_pair("key", &key)
+        .append_pair("destination", &bolt11)
+        .finish();
+    let review = post(&h.app, "/wallet/send/review", Some(&cookies), &review_form, Some(SITE)).await;
+    assert_eq!(review.status, StatusCode::OK);
+    let max_fee = field(&review.body, "max_fee_msat");
+    let pay_form = form_urlencoded::Serializer::new(String::new())
+        .append_pair("csrf", &csrf)
+        .append_pair("key", &key)
+        .append_pair("destination", &bolt11)
+        .append_pair("max_fee_msat", &max_fee)
+        .finish();
+    let pay_req = Request::post("/wallet/send")
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header("cookie", &cookies)
+        .header(ORIGIN, SITE)
+        .header("hx-request", "true")
+        .body(Body::from(pay_form))
+        .unwrap();
+    let paid = read(web::router(h.app.clone()).oneshot(pay_req).await.unwrap()).await;
+    assert_eq!(paid.status, StatusCode::OK);
+    assert!(paid.body.contains("data-return-app"));
+    assert!(paid.body.contains(&format!("href=\"{return_url}\"")));
+    assert!(paid.body.contains("Return to app.example.org"));
+    assert!(paid.body.contains("Back to wallet"));
+
+    // Navigating to /wallet same-origin keeps the return bar.
+    let same_origin_req = Request::get("/wallet")
+        .header("cookie", &cookies)
+        .header("sec-fetch-site", "same-origin")
+        .body(Body::empty())
+        .unwrap();
+    let same_origin = read(web::router(h.app.clone()).oneshot(same_origin_req).await.unwrap()).await;
+    assert!(same_origin.body.contains("Return to app.example.org"));
+
+    // Direct open (e.g. home-screen PWA icon or bookmark) clears the stale return bar.
+    let direct_req = Request::get("/wallet")
+        .header("cookie", &cookies)
+        .header("sec-fetch-site", "none")
+        .body(Body::empty())
+        .unwrap();
+    let direct = read(web::router(h.app.clone()).oneshot(direct_req).await.unwrap()).await;
+    assert!(!direct.body.contains("data-return-app"));
+    assert!(direct.cookies.iter().any(|cookie| cookie == "__Host-return_to="));
+
+    // Logout clears the return cookie too.
+    let logout_form = form_urlencoded::Serializer::new(String::new())
+        .append_pair("csrf", &csrf)
+        .finish();
+    let logged_out = post(&h.app, "/logout", Some(&cookies), &logout_form, Some(SITE)).await;
+    assert!(logged_out.cookies.iter().any(|cookie| cookie == "__Host-return_to="));
+}
+
+#[tokio::test]
+async fn return_to_rejects_untrusted_origins_and_preserves_handoff_return_url() {
+    let h = trusted().await;
+    let alice = nostr_account(&h, "alice", 11).await;
+    let session = session_for(&h, &alice).await;
+    let (bolt11, _) = h.lnd.external_invoice(1_000_000, None);
+
+    // Untrusted origin is ignored completely.
+    let evil = get(
+        &h.app,
+        &format!(
+            "/launch/lightning/{bolt11}?return_to={}",
+            encode("https://evil.example/phish")
+        ),
+        Some(&session),
+    )
+    .await;
+    assert_eq!(evil.status, StatusCode::OK);
+    assert!(!evil.body.contains("data-return-app"));
+    assert!(!evil.body.contains("evil.example"));
+    assert!(
+        !evil
+            .cookies
+            .iter()
+            .any(|cookie| cookie.starts_with("__Host-return_to="))
+    );
+
+    // Handoff POST with explicit trusted return_to carries the exact page URL to /wallet.
+    let return_url = format!("{APP}/payouts");
+    let form = form_urlencoded::Serializer::new(String::new())
+        .append_pair("event", &event_json(&handoff_event(11, now(), None)).to_string())
+        .append_pair("next", "/wallet")
+        .append_pair("return_to", &return_url)
+        .finish();
+    let started = post(&h.app, "/auth/nostr/handoff", None, &form, Some(APP)).await;
+    let return_cookie = started
+        .cookies
+        .iter()
+        .find(|cookie| cookie.starts_with("__Host-return_to="))
+        .expect("handoff stores trusted return_to")
+        .clone();
+    let resumed = resume(&h, &started, None).await;
+    assert_eq!(resumed.location.as_deref(), Some("/wallet"));
+    let wallet_cookies = format!("{}; {return_cookie}", resumed.cookie.unwrap());
+    let wallet = get(&h.app, "/wallet", Some(&wallet_cookies)).await;
+    assert_eq!(wallet.status, StatusCode::OK);
+    assert!(wallet.body.contains(&format!("href=\"{return_url}\"")));
+    assert!(wallet.body.contains("Return to app.example.org"));
+}
+
+#[tokio::test]
+async fn wallet_home_offers_qr_scanner_and_serves_jsqr_fallback() {
+    let h = harness().await;
+    let alice = password_account(&h, "alice").await;
+    let session = session_for(&h, &alice).await;
+    let page = get(&h.app, "/wallet", Some(&session)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains("data-scan-launch=\"/launch/lightning/\""));
+    let jsqr_url = web::assets::url("jsQR.js");
+    assert!(page.body.contains(&format!("data-jsqr-src=\"{jsqr_url}\"")));
+
+    let script = get(&h.app, jsqr_url, None).await;
+    assert_eq!(script.status, StatusCode::OK);
+    assert!(script.body.contains("jsQR"));
 }
