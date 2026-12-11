@@ -1,5 +1,5 @@
 [package]
-version = "0.3.6"
+version = "0.3.7"
 name = "satchel"
 description = "Multi-account Lightning wallet and Lightning Address server for test networks (Mutinynet/signet). Not for mainnet."
 authors = ["Luis Schwab <dev@luisschwab.net>", "Tee8z <tee8z@protonmail.com>"]
@@ -28,15 +28,15 @@ maud = { version = "0.27.0", features = ["axum"] }
 qrcode = { version = "0.14.1", default-features = false }
 reqwest = { version = "0.13.4", default-features = false, features = ["json", "native-tls"] }
 secp256k1 = { version = "0.31.1", default-features = false, features = ["std"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 sha2 = "0.11.0"
-sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "sqlite-bundled", "macros", "migrate"] }
-tokio = { version = "1.53.0", features = ["rt-multi-thread", "net", "macros", "sync", "signal", "time"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite-bundled", "macros", "migrate"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "macros", "sync", "signal", "time"] }
 toml = "1.1.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
-url = "2.5.8"
+url = "2.5.9"
 
 [dev-dependencies]
 tempfile = "3"

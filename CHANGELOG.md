@@ -5,6 +5,10 @@ Notable changes to Satchel. The format follows
 [Semantic Versioning](https://semver.org/). Before 1.0, a minor version may
 rename configuration keys; the entry says so when it does.
 
+## [0.3.7] - 2026-12-11
+
+- Update dependencies to patch all RustSec audit advisories and yanked crate warnings: `sqlx` 0.9.1 (`libsqlite3-sys` 0.40.0, RUSTSEC-2026-0459), `serde_json` 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659), `url` 2.5.9 (RUSTSEC-2026-0592), `rustix` 1.1.6 (RUSTSEC-2026-0486), `tokio` 1.54.1 (RUSTSEC-2026-0386), `serde` 1.0.230, and `pin-project-lite` 0.2.19.
+
 ## [0.3.6] - 2026-12-11
 
 - Add a phone/tablet **Scan QR code** button on the wallet home screen (opening scanned Lightning invoices, addresses, and LNURLs straight into Send), hide QR scanner controls on desktop screens, and bundle a self-hosted `jsQR` fallback so camera scanning works in iOS/iPadOS Safari and Firefox as well as Chromium.
