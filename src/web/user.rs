@@ -281,7 +281,8 @@ pub(super) async fn login(
         return Ok(busy(retry));
     };
     if !app.allow("login-ip", &ip.key(), app.rate.login_per_ip_per_minute, MINUTE)
-        || !app.allow("login-account", &username, app.rate.login_per_account_per_hour, HOUR)
+        || (username.len() <= auth::MAX_USERNAME_LEN
+            && !app.allow("login-account", &username, app.rate.login_per_account_per_hour, HOUR))
     {
         return Ok(retry("Too many login attempts. Wait a minute and try again."));
     }
@@ -341,10 +342,8 @@ pub(super) async fn nostr_challenge(State(app): State<Shared>, ip: ClientIp) -> 
     if !app.allow("nostr", &ip.key(), app.rate.login_per_ip_per_minute, MINUTE) {
         return json_error(StatusCode::TOO_MANY_REQUESTS, "Too many attempts. Wait a minute.");
     }
-    match app.challenges.issue() {
-        Some(challenge) => Json(json!({ "challenge": challenge, "url": app.nostr_auth_url() })).into_response(),
-        None => json_error(StatusCode::SERVICE_UNAVAILABLE, "Busy. Try again shortly."),
-    }
+    let challenge = app.challenges.issue(now());
+    Json(json!({ "challenge": challenge, "url": app.nostr_auth_url() })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -371,6 +370,12 @@ pub(super) async fn nostr_auth(
     headers: HeaderMap,
     Json(body): Json<NostrAuth>,
 ) -> Result<Response, Reject> {
+    if !app.allow("nostr-auth", &ip.key(), app.rate.login_per_ip_per_minute, MINUTE) {
+        return Ok(json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many attempts. Wait a minute.",
+        ));
+    }
     let pubkey = match nostr::verify_login(&body.event, &app.nostr_auth_url(), &app.challenges, now()) {
         Ok(pubkey) => pubkey,
         Err(message) => {

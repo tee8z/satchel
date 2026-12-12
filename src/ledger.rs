@@ -97,6 +97,8 @@ pub(crate) struct Grant<'a> {
     pub(crate) request_key: &'a str,
     pub(crate) memo: &'a str,
     pub(crate) max_balance_msat: i64,
+    /// When set, total ledger liabilities plus this grant must not exceed it.
+    pub(crate) max_liabilities_msat: Option<i64>,
     pub(crate) daily_limits: Option<DailyLimits<'a>>,
 }
 
@@ -222,16 +224,16 @@ async fn ensure_active(tx: &mut Tx, account_id: i64) -> Result<(), WalletError> 
     }
 }
 
+async fn liabilities_in(tx: &mut Transaction<'_, Sqlite>) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar::<_, i64>("SELECT COALESCE(SUM(amount_msat), 0) FROM ledger")
+        .fetch_one(&mut **tx)
+        .await
+}
+
 impl Db {
     pub(crate) async fn balance(&self, account_id: i64) -> Result<i64, sqlx::Error> {
         sqlx::query_scalar::<_, i64>("SELECT COALESCE(SUM(amount_msat), 0) FROM ledger WHERE account_id = ?")
             .bind(account_id)
-            .fetch_one(&self.read)
-            .await
-    }
-
-    pub(crate) async fn liabilities(&self) -> Result<i64, sqlx::Error> {
-        sqlx::query_scalar::<_, i64>("SELECT COALESCE(SUM(amount_msat), 0) FROM ledger")
             .fetch_one(&self.read)
             .await
     }
@@ -585,6 +587,12 @@ impl Db {
             return Ok(existing);
         }
         ensure_active(&mut tx, grant.account_id).await?;
+        if let Some(max_liabilities) = grant.max_liabilities_msat {
+            let liabilities = liabilities_in(&mut tx).await?;
+            if liabilities.saturating_add(grant.amount_msat) > max_liabilities {
+                return Err(WalletError::limit("The faucet is empty right now."));
+            }
+        }
         if let Some(limits) = &grant.daily_limits {
             let since = now() - 86_400;
             let (mine, everyone) = sqlx::query_as::<_, (i64, i64)>(

@@ -144,6 +144,7 @@ pub(crate) async fn maintain_forever(app: Shared) {
         every.tick().await;
         let now = now();
         app.pow.prune(now);
+        app.challenges.prune(now);
         match app.wallet.db.delete_expired_blocks(now).await {
             Ok(0) => {}
             Ok(_) => {

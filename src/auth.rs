@@ -11,6 +11,7 @@ use crate::util::{random_token, sha256};
 
 pub(crate) const MIN_PASSWORD_LEN: usize = 10;
 const MAX_PASSWORD_LEN: usize = 256;
+pub(crate) const MAX_USERNAME_LEN: usize = 32;
 
 /// Names nobody can register, so the operator and common mailbox names stay free.
 const RESERVED_USERNAMES: &[&str] = &[

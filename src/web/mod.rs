@@ -24,7 +24,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use axum::extract::{ConnectInfo, FromRequestParts, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Request, State};
 use axum::http::header::{
     ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST, LOCATION, ORIGIN,
     REFERER, REFERRER_POLICY, SET_COOKIE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
@@ -38,7 +38,7 @@ use axum::{Json, Router};
 use url::Url;
 
 use crate::auth;
-use crate::blocklist::Blocklist;
+use crate::blocklist::{Blocklist, Cidr};
 use crate::config::{Config, RateLimits, public_origin};
 use crate::db::Account;
 use crate::handoff::{RETURN_TO_TTL_SECS, ReturnApp, decode_return_cookie, encode_return_cookie, safe_return_to};
@@ -55,6 +55,7 @@ const CONTENT_SECURITY_POLICY_VALUE: &str = "default-src 'none'; script-src 'sel
      base-uri 'none'; frame-ancestors 'none'";
 
 const OPERATOR_SESSION_SECS: i64 = 12 * 3600;
+const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
 
 pub(crate) struct App {
     pub(crate) wallet: Arc<Wallet>,
@@ -71,6 +72,7 @@ pub(crate) struct App {
     /// A separate origin for the operator pages; when set, `/admin` answers only there.
     pub(crate) operator_origin: Option<Url>,
     pub(crate) client_ip_header: Option<HeaderName>,
+    pub(crate) trusted_proxies: Vec<Cidr>,
     /// `server.handoff_origins`, serialized as browsers send `Origin`.
     pub(crate) handoff_origins: Vec<String>,
     pub(crate) reserved: HashSet<String>,
@@ -89,6 +91,21 @@ impl App {
             .map(|name| HeaderName::from_bytes(name.trim().to_ascii_lowercase().as_bytes()))
             .transpose()
             .context("invalid server.client_ip_header")?;
+        let trusted_proxies = if config.server.trusted_proxies.is_empty() {
+            vec![
+                Cidr::parse("127.0.0.1/32").expect("loopback v4 CIDR is valid"),
+                Cidr::parse("::1/128").expect("loopback v6 CIDR is valid"),
+            ]
+        } else {
+            config
+                .server
+                .trusted_proxies
+                .iter()
+                .map(|entry| {
+                    Cidr::parse(entry).with_context(|| format!("invalid server.trusted_proxies entry: {entry:?}"))
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
         let operator_origin = config
             .server
             .operator_url
@@ -115,6 +132,7 @@ impl App {
             admin_hash,
             operator_origin,
             client_ip_header,
+            trusted_proxies,
             handoff_origins,
             reserved: config
                 .server
@@ -279,6 +297,7 @@ pub(crate) fn router(app: Shared) -> Router {
         .route("/assets/{file}", get(assets::serve))
         .route("/healthz", get(healthz))
         .fallback(not_found)
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app)
 }
@@ -522,16 +541,17 @@ impl ClientIp {
     }
 
     pub(crate) fn from_request(app: &App, headers: &HeaderMap, extensions: &Extensions) -> Self {
-        let forwarded = app
-            .client_ip_header
-            .as_ref()
-            .and_then(|name| headers.get(name))
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.rsplit(',').next())
-            .and_then(|value| value.trim().parse::<IpAddr>().ok());
         let peer = extensions
             .get::<ConnectInfo<SocketAddr>>()
             .map(|ConnectInfo(address)| address.ip());
+        let from_trusted_proxy = peer.is_some_and(|ip| app.trusted_proxies.iter().any(|cidr| cidr.contains(ip)));
+        let forwarded = from_trusted_proxy
+            .then_some(app.client_ip_header.as_ref())
+            .flatten()
+            .and_then(|name| headers.get_all(name).iter().next_back())
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.rsplit(',').next())
+            .and_then(|value| value.trim().parse::<IpAddr>().ok());
         Self {
             addr: forwarded.or(peer).unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
             ipv6_prefix: app.rate.ipv6_prefix_len,

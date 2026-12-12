@@ -416,6 +416,41 @@ async fn the_faucet_keeps_to_its_limits_and_the_node_balance() {
 }
 
 #[tokio::test]
+async fn concurrent_faucet_claims_never_exceed_channel_balance() {
+    let h = harness_with(|config| {
+        config.faucet.amount_sat = 10_000;
+        config.faucet.per_account_daily_sat = 50_000;
+        config.faucet.per_address_daily_sat = 100_000;
+        config.faucet.global_daily_sat = 100_000;
+    })
+    .await;
+    // Enough channel balance for exactly one 10_000 sat claim.
+    h.lnd.lock().channel_local_msat = 10_000_000;
+    let mut accounts = Vec::new();
+    for index in 0..8 {
+        accounts.push(h.account(&format!("user{index}")).await);
+    }
+    let mut tasks = Vec::new();
+    for account in accounts {
+        let wallet = h.wallet.clone();
+        tasks.push(tokio::spawn(async move {
+            wallet.faucet(&account, &random_token(), CLIENT).await
+        }));
+    }
+    let mut succeeded = 0usize;
+    for task in tasks {
+        if task.await.unwrap().is_ok() {
+            succeeded += 1;
+        }
+    }
+    assert_eq!(
+        succeeded, 1,
+        "only one concurrent faucet claim may fit in channel_local_msat"
+    );
+    assert_eq!(h.wallet.db.totals().await.unwrap().liabilities_msat, 10_000_000);
+}
+
+#[tokio::test]
 async fn lightning_address_payments_check_the_invoice_they_get() {
     // The LNURL client refuses private hosts before any request, so an
     // external address on a loopback name never reaches the network.

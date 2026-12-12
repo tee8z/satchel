@@ -3,21 +3,27 @@
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bech32::{Bech32, Hrp};
 use secp256k1::schnorr::Signature;
 use secp256k1::{Secp256k1, VerifyOnly, XOnlyPublicKey};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::util::{random_token, sha256};
+use crate::util::{constant_time_eq, hmac_sha256, sha256};
 
 pub(crate) const AUTH_KIND: u64 = 27235;
 /// How far a signed login or handoff event's time may be from ours.
 pub(crate) const MAX_CLOCK_SKEW_SECS: u64 = 120;
-const CHALLENGE_TTL: Duration = Duration::from_secs(300);
-const MAX_CHALLENGES: usize = 10_000;
+const CHALLENGE_TTL_SECS: i64 = 300;
+const CHALLENGE_LEN: usize = 40;
+const SIGNED_LEN: usize = 24;
+const TAG_LEN: usize = 16;
+/// Consumed login challenges remembered until they expire. Only valid signed
+/// login attempts enter this map, so issuing challenges allocates nothing.
+const MAX_CONSUMED: usize = 100_000;
 
 static SECP: LazyLock<Secp256k1<VerifyOnly>> = LazyLock::new(Secp256k1::verification_only);
 
@@ -32,28 +38,75 @@ pub(crate) struct Event {
     pub(crate) sig: String,
 }
 
-/// Challenges handed out and not yet used, held in memory for five minutes.
-#[derive(Debug, Default)]
+/// Stateless HMAC-signed login challenges, with a bounded set of consumed
+/// nonces held until expiry so issuing challenges cannot exhaust memory.
 pub(crate) struct Challenges {
-    issued: Mutex<HashMap<String, Instant>>,
+    secret: [u8; 32],
+    consumed: Mutex<HashMap<[u8; 16], i64>>,
+}
+
+impl Default for Challenges {
+    fn default() -> Self {
+        let mut secret = [0u8; 32];
+        getrandom::fill(&mut secret).expect("the operating system random source is available");
+        Self {
+            secret,
+            consumed: Mutex::default(),
+        }
+    }
 }
 
 impl Challenges {
-    /// `None` when too many challenges are outstanding.
-    pub(crate) fn issue(&self) -> Option<String> {
-        let mut issued = self.issued.lock().expect("challenge lock is not poisoned");
-        issued.retain(|_, at| at.elapsed() < CHALLENGE_TTL);
-        if issued.len() >= MAX_CHALLENGES {
-            return None;
-        }
-        let challenge = random_token();
-        issued.insert(challenge.clone(), Instant::now());
-        Some(challenge)
+    /// Issues a stateless HMAC-signed challenge valid for five minutes.
+    pub(crate) fn issue(&self, now: i64) -> String {
+        let mut bytes = [0u8; CHALLENGE_LEN];
+        getrandom::fill(&mut bytes[..16]).expect("the operating system random source is available");
+        let expires_at = now.saturating_add(CHALLENGE_TTL_SECS);
+        bytes[16..24].copy_from_slice(&u64::try_from(expires_at).unwrap_or(0).to_be_bytes());
+        let tag = hmac_sha256(&self.secret, &bytes[..SIGNED_LEN]);
+        bytes[SIGNED_LEN..].copy_from_slice(&tag[..TAG_LEN]);
+        URL_SAFE_NO_PAD.encode(bytes)
     }
 
-    fn consume(&self, challenge: &str) -> bool {
-        let mut issued = self.issued.lock().expect("challenge lock is not poisoned");
-        issued.remove(challenge).is_some_and(|at| at.elapsed() < CHALLENGE_TTL)
+    fn verify(&self, challenge: &str, now: i64) -> Option<([u8; 16], i64)> {
+        let raw = URL_SAFE_NO_PAD.decode(challenge).ok()?;
+        let bytes = <[u8; CHALLENGE_LEN]>::try_from(raw).ok()?;
+        let tag = hmac_sha256(&self.secret, &bytes[..SIGNED_LEN]);
+        if !constant_time_eq(&tag[..TAG_LEN], &bytes[SIGNED_LEN..]) {
+            return None;
+        }
+        let mut expiry = [0u8; 8];
+        expiry.copy_from_slice(&bytes[16..24]);
+        let expires_at = i64::try_from(u64::from_be_bytes(expiry)).ok()?;
+        if expires_at <= now {
+            return None;
+        }
+        let mut nonce = [0u8; 16];
+        nonce.copy_from_slice(&bytes[..16]);
+        Some((nonce, expires_at))
+    }
+
+    fn consume(&self, nonce: [u8; 16], expires_at: i64, now: i64) -> Result<(), &'static str> {
+        let mut consumed = self.consumed.lock().expect("challenge lock is not poisoned");
+        if consumed.contains_key(&nonce) {
+            return Err("The login challenge expired. Try again.");
+        }
+        if consumed.len() >= MAX_CONSUMED {
+            consumed.retain(|_, exp| *exp > now);
+            if consumed.len() >= MAX_CONSUMED {
+                return Err("Busy. Try again shortly.");
+            }
+        }
+        consumed.insert(nonce, expires_at);
+        Ok(())
+    }
+
+    /// Forgets consumed challenges that have already expired.
+    pub(crate) fn prune(&self, now: i64) {
+        self.consumed
+            .lock()
+            .expect("challenge lock is not poisoned")
+            .retain(|_, exp| *exp > now);
     }
 }
 
@@ -124,10 +177,11 @@ pub(crate) fn verify_login(
     now: i64,
 ) -> Result<String, &'static str> {
     let challenge = tag(event, "challenge").ok_or("The signed event has no challenge.")?;
+    let (nonce, expires_at) = challenges
+        .verify(challenge, now)
+        .ok_or("The login challenge expired. Try again.")?;
     let pubkey = verify_http_auth(event, url, "POST", MAX_CLOCK_SKEW_SECS, now)?;
-    if !challenges.consume(challenge) {
-        return Err("The login challenge expired. Try again.");
-    }
+    challenges.consume(nonce, expires_at, now)?;
     Ok(pubkey)
 }
 
@@ -213,12 +267,13 @@ pub(crate) mod tests {
     #[test]
     fn accepts_a_signed_challenge_once() {
         let challenges = Challenges::default();
-        let challenge = challenges.issue().unwrap();
-        let event = signed_event(7, URL, &challenge, now());
-        let pubkey = verify_login(&event, URL, &challenges, now()).unwrap();
+        let t = now();
+        let challenge = challenges.issue(t);
+        let event = signed_event(7, URL, &challenge, t);
+        let pubkey = verify_login(&event, URL, &challenges, t).unwrap();
         assert_eq!(pubkey, event.pubkey);
         assert!(
-            verify_login(&event, URL, &challenges, now()).is_err(),
+            verify_login(&event, URL, &challenges, t).is_err(),
             "challenges are single use"
         );
         assert!(npub(&pubkey).starts_with("npub1"));
@@ -227,22 +282,41 @@ pub(crate) mod tests {
     #[test]
     fn rejects_tampering_wrong_urls_and_stale_events() {
         let challenges = Challenges::default();
-        let challenge = challenges.issue().unwrap();
-        let mut tampered = signed_event(7, URL, &challenge, now());
+        let t = now();
+        let challenge = challenges.issue(t);
+        let mut tampered = signed_event(7, URL, &challenge, t);
         tampered.content = "changed".into();
-        assert!(verify_login(&tampered, URL, &challenges, now()).is_err());
-        let mut forged = signed_event(7, URL, &challenge, now());
-        forged.pubkey = signed_event(8, URL, &challenge, now()).pubkey;
+        assert!(verify_login(&tampered, URL, &challenges, t).is_err());
+        let mut forged = signed_event(7, URL, &challenge, t);
+        forged.pubkey = signed_event(8, URL, &challenge, t).pubkey;
         forged.id = hex::encode(event_id(&forged));
-        assert!(verify_login(&forged, URL, &challenges, now()).is_err());
-        let other_site = signed_event(7, "https://evil.example/auth/nostr", &challenge, now());
-        assert!(verify_login(&other_site, URL, &challenges, now()).is_err());
-        let stale = signed_event(7, URL, &challenge, now() - 600);
-        assert!(verify_login(&stale, URL, &challenges, now()).is_err());
-        let unknown = signed_event(7, URL, "not-issued", now());
-        assert!(verify_login(&unknown, URL, &challenges, now()).is_err());
+        assert!(verify_login(&forged, URL, &challenges, t).is_err());
+        let other_site = signed_event(7, "https://evil.example/auth/nostr", &challenge, t);
+        assert!(verify_login(&other_site, URL, &challenges, t).is_err());
+        let stale = signed_event(7, URL, &challenge, t - 600);
+        assert!(verify_login(&stale, URL, &challenges, t).is_err());
+        let unknown = signed_event(7, URL, "not-issued", t);
+        assert!(verify_login(&unknown, URL, &challenges, t).is_err());
+        let expired = signed_event(7, URL, &challenge, t + CHALLENGE_TTL_SECS);
+        assert!(verify_login(&expired, URL, &challenges, t + CHALLENGE_TTL_SECS).is_err());
         // None of the rejected events used up the real challenge.
-        let good = signed_event(7, URL, &challenge, now());
-        assert!(verify_login(&good, URL, &challenges, now()).is_ok());
+        let good = signed_event(7, URL, &challenge, t);
+        assert!(verify_login(&good, URL, &challenges, t).is_ok());
+    }
+
+    #[test]
+    fn issuing_many_challenges_does_not_exhaust_state() {
+        let challenges = Challenges::default();
+        let t = now();
+        for _ in 0..12_000 {
+            let _ = challenges.issue(t);
+        }
+        assert_eq!(challenges.consumed.lock().unwrap().len(), 0);
+        let challenge = challenges.issue(t);
+        let event = signed_event(9, URL, &challenge, t);
+        assert!(verify_login(&event, URL, &challenges, t).is_ok());
+        assert_eq!(challenges.consumed.lock().unwrap().len(), 1);
+        challenges.prune(t + CHALLENGE_TTL_SECS + 1);
+        assert_eq!(challenges.consumed.lock().unwrap().len(), 0);
     }
 }

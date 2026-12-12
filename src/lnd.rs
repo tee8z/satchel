@@ -477,24 +477,23 @@ impl LndRest {
     }
 }
 
-/// Reads a payment stream until a final status. A rejection before any
-/// update means LND never started the payment.
-async fn follow_payment(response: Response, before_update: fn(String) -> PaymentStatus) -> Result<PaymentStatus> {
+/// Reads a payment stream until a final status. Non-2xx HTTP responses and
+/// stream errors leave the outcome unknown so reconciliation verifies payment
+/// state via `track_payment` before refunding any ledger hold.
+async fn follow_payment(response: Response) -> Result<PaymentStatus> {
     let status = response.status();
     if !status.is_success() {
         let body = read_body(response).await?;
-        return Ok(before_update(rpc_error(status, &body).message));
+        return Err(rpc_error(status, &body).into());
     }
     let mut lines = JsonLines::new(response);
-    let mut updates = 0_u32;
     loop {
         match lines.next::<LndPayment>().await? {
             Some(StreamItem::Result(payment)) => match payment.status() {
-                PaymentStatus::InFlight => updates += 1,
+                PaymentStatus::InFlight => {}
                 done => return Ok(done),
             },
-            Some(StreamItem::Error(message)) if updates == 0 => return Ok(before_update(message)),
-            Some(StreamItem::Error(message)) => bail!("payment stream error after it started: {message}"),
+            Some(StreamItem::Error(message)) => bail!("payment stream error: {message}"),
             None => bail!("payment stream ended without a final status"),
         }
     }
@@ -513,12 +512,6 @@ async fn first_payment_status(request: RequestBuilder) -> Result<PaymentStatus> 
         Some(StreamItem::Result(payment)) => Ok(payment.status()),
         Some(StreamItem::Error(message)) => Ok(not_initiated(message)),
         None => bail!("track stream ended without a status"),
-    }
-}
-
-fn rejected(message: String) -> PaymentStatus {
-    PaymentStatus::Failed {
-        reason: format!("The node refused the payment: {message}"),
     }
 }
 
@@ -625,7 +618,7 @@ impl Lightning for LndRest {
                 .send()
                 .await?;
             let deadline = Duration::from_secs(u64::from(self.payment_timeout_secs) + 30);
-            tokio::time::timeout(deadline, follow_payment(response, rejected))
+            tokio::time::timeout(deadline, follow_payment(response))
                 .await
                 .context("payment stream timed out")?
         })
@@ -808,6 +801,55 @@ mod tests {
         assert!(matches!(
             not_initiated("connection reset".into()),
             PaymentStatus::InFlight
+        ));
+    }
+
+    #[tokio::test]
+    async fn follow_payment_treats_ambiguous_errors_as_unknown_not_failed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn serve_once(status_line: &str, body: &str) -> Response {
+            let raw = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket.write_all(raw.as_bytes()).await;
+            });
+            reqwest::Client::new()
+                .get(format!("http://{addr}/"))
+                .send()
+                .await
+                .unwrap()
+        }
+
+        // Non-2xx response must NOT become PaymentStatus::Failed.
+        let resp = serve_once("502 Bad Gateway", r#"{"message":"upstream timed out"}"#).await;
+        assert!(follow_payment(resp).await.is_err());
+
+        // Stream error before any IN_FLIGHT update must NOT become PaymentStatus::Failed.
+        let resp = serve_once(
+            "200 OK",
+            "{\"error\":{\"code\":2,\"message\":\"payment is in transition\"}}\n",
+        )
+        .await;
+        assert!(follow_payment(resp).await.is_err());
+
+        // Explicit terminal FAILED status from LND IS treated as Failed.
+        let resp = serve_once(
+            "200 OK",
+            "{\"result\":{\"status\":\"IN_FLIGHT\"}}\n{\"result\":{\"status\":\"FAILED\",\"failure_reason\":\"FAILURE_REASON_NO_ROUTE\"}}\n",
+        )
+        .await;
+        assert!(matches!(
+            follow_payment(resp).await.unwrap(),
+            PaymentStatus::Failed { reason } if reason.contains("No route")
         ));
     }
 }
