@@ -8,6 +8,8 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use url::Url;
 
+use crate::blocklist::Cidr;
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Config {
@@ -41,9 +43,13 @@ pub(crate) struct Server {
     #[serde(default)]
     pub(crate) metrics_address: Option<SocketAddr>,
     /// Header holding the client address when a trusted proxy sets it,
-    /// for example `x-forwarded-for` (the right-most entry is used).
+    /// for example `x-forwarded-for` (the right-most entry of the last header line is used).
     #[serde(default)]
     pub(crate) client_ip_header: Option<String>,
+    /// Peer addresses or CIDRs trusted to set `client_ip_header`.
+    /// Defaults to loopback (`127.0.0.1/32` and `::1/128`) when empty.
+    #[serde(default)]
+    pub(crate) trusted_proxies: Vec<String>,
     /// File with the operator's argon2 password hash (`satchel hash-password`).
     /// `SATCHEL_ADMIN_PASSWORD_HASH` overrides it. No hash, no admin pages.
     #[serde(default)]
@@ -294,6 +300,11 @@ impl Config {
                 bail!("server.handoff_origins entries must be HTTPS origins without a path: {origin:?}");
             }
         }
+        for proxy in &self.server.trusted_proxies {
+            if Cidr::parse(proxy).is_none() {
+                bail!("server.trusted_proxies entries must be IP addresses or CIDRs: {proxy:?}");
+            }
+        }
         let limits = &self.limits;
         let msat = |sats: u64| sats.checked_mul(1000).filter(|value| *value <= MAX_SAFE_JSON_INTEGER);
         for (name, value) in [
@@ -454,5 +465,17 @@ mod tests {
             let origins = vars(&[("SATCHEL_SERVER__HANDOFF_ORIGINS", bad)]);
             assert!(Config::parse(text, origins).is_err(), "{bad} must be refused");
         }
+    }
+
+    #[test]
+    fn trusted_proxies_must_be_valid_ips_or_cidrs() {
+        let text = include_str!("../example/config.toml.example");
+        let good = vars(&[(
+            "SATCHEL_SERVER__TRUSTED_PROXIES",
+            r#"["127.0.0.1", "10.0.0.0/24", "::1/128"]"#,
+        )]);
+        assert_eq!(Config::parse(text, good).unwrap().server.trusted_proxies.len(), 3);
+        let bad = vars(&[("SATCHEL_SERVER__TRUSTED_PROXIES", r#"["not-an-ip"]"#)]);
+        assert!(Config::parse(text, bad).is_err());
     }
 }

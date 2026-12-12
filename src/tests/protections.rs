@@ -2,7 +2,10 @@
 //! global sign-up caps, client address grouping, operator blocks, freezing,
 //! the per-address faucet cap, and the open-invoice cap.
 
+use std::net::SocketAddr;
+
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use axum::http::header::{CONTENT_TYPE, COOKIE, ORIGIN};
 use axum::http::{Request, StatusCode};
 use serde_json::{Value, json};
@@ -28,7 +31,10 @@ async fn behind_proxy(adjust: impl FnOnce(&mut crate::config::Config)) -> Harnes
 }
 
 async fn get_from(app: &Shared, uri: &str, client: &str) -> Reply {
-    let request = Request::get(uri).header(FORWARDED, client).body(Body::empty()).unwrap();
+    let mut request = Request::get(uri).header(FORWARDED, client).body(Body::empty()).unwrap();
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40_000))));
     read(web::router(app.clone()).oneshot(request).await.unwrap()).await
 }
 
@@ -40,13 +46,11 @@ async fn post_from(app: &Shared, uri: &str, client: &str, cookie: Option<&str>, 
     if let Some(cookie) = cookie {
         request = request.header(COOKIE, cookie);
     }
-    read(
-        web::router(app.clone())
-            .oneshot(request.body(Body::from(form.to_owned())).unwrap())
-            .await
-            .unwrap(),
-    )
-    .await
+    let mut request = request.body(Body::from(form.to_owned())).unwrap();
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40_000))));
+    read(web::router(app.clone()).oneshot(request).await.unwrap()).await
 }
 
 const PASSWORDS: &str = "password=correct+horse+battery&confirm=correct+horse+battery";
@@ -572,4 +576,75 @@ async fn metrics(app: &Shared) -> String {
         .await
         .unwrap();
     read(response).await.body
+}
+
+#[tokio::test]
+async fn client_ip_ignores_untrusted_peers_and_reads_last_forwarded_header() {
+    let h = behind_proxy(|_| {}).await;
+    // Block 198.51.100.99; untrusted direct peer cannot evade block via spoofed X-Forwarded-For.
+    h.wallet
+        .db
+        .add_block(&Cidr::parse("198.51.100.99/32").unwrap(), "spoof", None)
+        .await
+        .unwrap();
+    h.app.blocks.reload(&h.wallet.db).await.unwrap();
+
+    let mut spoofed = Request::get("/")
+        .header(FORWARDED, "203.0.113.5")
+        .body(Body::empty())
+        .unwrap();
+    spoofed
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([198, 51, 100, 99], 50_000))));
+    let reply = read(web::router(h.app.clone()).oneshot(spoofed).await.unwrap()).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+
+    // Trusted proxy with duplicate X-Forwarded-For header lines uses the LAST header line.
+    let mut dup = Request::get("/")
+        .header(FORWARDED, "203.0.113.5")
+        .header(FORWARDED, "198.51.100.99")
+        .body(Body::empty())
+        .unwrap();
+    dup.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50_000))));
+    let reply = read(web::router(h.app.clone()).oneshot(dup).await.unwrap()).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn nostr_auth_is_rate_limited_per_ip() {
+    let h = harness_with(|config| {
+        config.rate_limits.login_per_ip_per_minute = 2;
+    })
+    .await;
+    for attempt in 0..3 {
+        let event = signed_event(7, &h.app.nostr_auth_url(), "bogus", now());
+        let reply = post_json(
+            &h.app,
+            "/auth/nostr",
+            &json!({ "mode": "login", "event": event_json(&event) }),
+        )
+        .await;
+        if attempt < 2 {
+            assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+        } else {
+            assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+        }
+    }
+}
+
+#[tokio::test]
+async fn rejects_oversized_request_bodies_and_bounds_login_account_keys() {
+    let h = harness().await;
+    let oversized = format!("username={}&password=x", "a".repeat(80 * 1024));
+    let reply = post(&h.app, "/login", None, &oversized, Some(SITE)).await;
+    assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // A username longer than MAX_USERNAME_LEN must not create a login-account limiter entry.
+    let before = h.app.limiter.tracked();
+    let long_user = format!("username={}&password=wrongpassword", "b".repeat(100));
+    let reply = post(&h.app, "/login", None, &long_user, Some(SITE)).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    // Only the login-ip key should have been tracked, not a login-account key.
+    assert_eq!(h.app.limiter.tracked(), before + 1);
 }

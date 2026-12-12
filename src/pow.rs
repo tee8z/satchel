@@ -20,7 +20,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::config;
-use crate::util::constant_time_eq;
+use crate::util::{constant_time_eq, hmac_sha256};
 
 /// How long a challenge may be solved and used.
 pub(crate) const CHALLENGE_TTL_SECS: i64 = 600;
@@ -207,24 +207,6 @@ fn leading_zero_bits(hash: &[u8; 32]) -> u32 {
         }
     }
     bits
-}
-
-/// HMAC-SHA256 (RFC 2104).
-fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    let mut block = [0u8; 64];
-    if key.len() > block.len() {
-        block[..32].copy_from_slice(&crate::util::sha256(key));
-    } else {
-        block[..key.len()].copy_from_slice(key);
-    }
-    let mut inner = Sha256::new();
-    inner.update(block.map(|byte| byte ^ 0x36));
-    inner.update(message);
-    let inner: [u8; 32] = inner.finalize().into();
-    let mut outer = Sha256::new();
-    outer.update(block.map(|byte| byte ^ 0x5c));
-    outer.update(inner);
-    outer.finalize().into()
 }
 
 /// The smallest nonce that solves a challenge, as the browser's worker finds it.

@@ -744,14 +744,12 @@ impl Wallet {
             return Ok(existing);
         }
         // Balances are claims on the node: never promise more than its channels hold.
+        // The liabilities check runs inside `Db::grant`'s write transaction so
+        // concurrent faucet claims cannot race past the node's channel balance.
         let node = self.lnd.balances().await.map_err(|error| {
             warn!(%error, "cannot read node balance for the faucet");
             WalletError::Unavailable
         })?;
-        let liabilities = u64::try_from(self.db.liabilities().await?).unwrap_or(0);
-        if liabilities.saturating_add(self.faucet.amount_msat) > node.channel_local_msat {
-            return Err(WalletError::limit("The faucet is empty right now."));
-        }
         let grant = Grant {
             account_id: account.id,
             kind: "faucet",
@@ -759,6 +757,7 @@ impl Wallet {
             request_key: &key,
             memo: "Test sats from the faucet",
             max_balance_msat: to_i64(self.limits.max_balance_msat),
+            max_liabilities_msat: Some(to_i64(node.channel_local_msat)),
             daily_limits: Some(DailyLimits {
                 per_account: to_i64(self.faucet.per_account_daily_msat),
                 per_address: to_i64(self.faucet.per_address_daily_msat),
@@ -794,6 +793,7 @@ impl Wallet {
                 &memo
             },
             max_balance_msat: to_i64(self.limits.max_balance_msat),
+            max_liabilities_msat: None,
             daily_limits: None,
         };
         self.db.grant(&grant).await

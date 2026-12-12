@@ -1,11 +1,23 @@
 //! Fixed-window rate limits per client address and per account, in memory.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::util::sha256;
+
 const MAX_KEYS: usize = 100_000;
+const MAX_KEY_BYTES: usize = 128;
+
+fn bounded_key(key: &str) -> Cow<'_, str> {
+    if key.len() <= MAX_KEY_BYTES {
+        Cow::Borrowed(key)
+    } else {
+        Cow::Owned(format!("sha256:{}", hex::encode(sha256(key.as_bytes()))))
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct Window {
@@ -39,9 +51,10 @@ impl RateLimiter {
         if limit == 0 {
             return false;
         }
+        let key = bounded_key(key);
         let mut windows = self.windows.lock().expect("rate limiter lock is not poisoned");
         let now = Instant::now();
-        if windows.len() >= self.max_keys && !windows.contains_key(key) {
+        if windows.len() >= self.max_keys && !windows.contains_key(key.as_ref()) {
             evict(&mut windows, now, self.max_keys);
         }
         let fresh = Window {
@@ -49,7 +62,7 @@ impl RateLimiter {
             length: window,
             count: 0,
         };
-        let entry = windows.entry(key.to_owned()).or_insert(fresh);
+        let entry = windows.entry(key.into_owned()).or_insert(fresh);
         if now.duration_since(entry.start) >= window {
             *entry = fresh;
         }
@@ -139,6 +152,19 @@ mod tests {
             assert!(limiter.allow(&format!("other:{index}"), 1, minute));
             assert!(limiter.tracked() <= 4);
         }
+    }
+
+    #[test]
+    fn bounds_oversized_keys() {
+        let limiter = RateLimiter::default();
+        let long = "a".repeat(10_000);
+        assert!(limiter.allow(&long, 1, Duration::from_secs(60)));
+        assert!(!limiter.allow(&long, 1, Duration::from_secs(60)));
+        let stored_len = limiter.windows.lock().unwrap().keys().next().unwrap().len();
+        assert!(
+            stored_len <= MAX_KEY_BYTES,
+            "stored key length {stored_len} exceeded bound"
+        );
     }
 
     #[test]
