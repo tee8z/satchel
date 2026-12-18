@@ -5,6 +5,12 @@ Notable changes to Satchel. The format follows
 [Semantic Versioning](https://semver.org/). Before 1.0, a minor version may
 rename configuration keys; the entry says so when it does.
 
+## [0.3.8] - 2026-12-18
+
+- Adopt 5day4cast's 70s broadcast weather theme across the wallet and operator pages (`#081230` night canvas, `#1b2f7a` cobalt slabs, warm cream ink and paper inputs, `#ffc93c` gold CTAs, three broadcast stripes, and `tabular-nums`), along with WCAG AA contrast verification, skip links, `:focus-visible` outlines, 44px touch targets, `autocomplete`/`role="alert"` form improvements, and `prefers-reduced-motion` support (#36).
+- Harden LND invoice/payment refund handling, Nostr authentication, faucet liability checks, trusted proxy IP extraction, and login rate limits (#35).
+- Update Cargo dependencies (including `argon2 0.6` and `secp256k1 0.33`) and GitHub Actions workflow pins (#36).
+
 ## [0.3.7] - 2026-12-11
 
 - Update dependencies to patch all RustSec audit advisories and yanked crate warnings: `sqlx` 0.9.1 (`libsqlite3-sys` 0.40.0, RUSTSEC-2026-0459), `serde_json` 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659), `url` 2.5.9 (RUSTSEC-2026-0592), `rustix` 1.1.6 (RUSTSEC-2026-0486), `tokio` 1.54.1 (RUSTSEC-2026-0386), `serde` 1.0.230, and `pin-project-lite` 0.2.19.
