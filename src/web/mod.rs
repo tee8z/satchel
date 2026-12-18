@@ -49,9 +49,9 @@ use crate::ratelimit::{RateLimiter, client_key};
 use crate::util::constant_time_eq;
 use crate::wallet::Wallet;
 
-/// Scripts, workers, styles, manifests, and connections from this origin only; nothing inline, no eval.
+/// Scripts, workers, styles, fonts, manifests, and connections from this origin only; nothing inline, no eval.
 const CONTENT_SECURITY_POLICY_VALUE: &str = "default-src 'none'; script-src 'self'; worker-src 'self'; \
-     style-src 'self'; img-src 'self' data:; manifest-src 'self'; connect-src 'self'; form-action 'self'; \
+     style-src 'self'; font-src 'self'; img-src 'self' data:; manifest-src 'self'; connect-src 'self'; form-action 'self'; \
      base-uri 'none'; frame-ancestors 'none'";
 
 const OPERATOR_SESSION_SECS: i64 = 12 * 3600;

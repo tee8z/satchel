@@ -63,9 +63,10 @@ static ASSETS: LazyLock<[Asset; 6]> = LazyLock::new(|| {
     ]
 });
 
-/// The web app manifest and its icons. The manifest names the icons by plain
-/// path, so these are also served without the hash, with a shorter cache.
-static APP_ICONS: LazyLock<[Asset; 6]> = LazyLock::new(|| {
+/// The web app manifest, icons, and self-hosted fonts. Manifest icons and
+/// CSS `@font-face` rules name these by plain path, so they are also served
+/// without the hash, with a shorter cache.
+static APP_ICONS: LazyLock<[Asset; 10]> = LazyLock::new(|| {
     [
         asset(
             "manifest.webmanifest",
@@ -84,6 +85,26 @@ static APP_ICONS: LazyLock<[Asset; 6]> = LazyLock::new(|| {
             "apple-touch-icon.png",
             "image/png",
             include_bytes!("../../assets/apple-touch-icon.png"),
+        ),
+        asset(
+            "barlow-condensed-600.woff2",
+            "font/woff2",
+            include_bytes!("../../assets/vendor/fonts/barlow-condensed-600.woff2"),
+        ),
+        asset(
+            "barlow-condensed-700.woff2",
+            "font/woff2",
+            include_bytes!("../../assets/vendor/fonts/barlow-condensed-700.woff2"),
+        ),
+        asset(
+            "barlow-condensed-700-italic.woff2",
+            "font/woff2",
+            include_bytes!("../../assets/vendor/fonts/barlow-condensed-700-italic.woff2"),
+        ),
+        asset(
+            "public-sans.woff2",
+            "font/woff2",
+            include_bytes!("../../assets/vendor/fonts/public-sans.woff2"),
         ),
     ]
 });

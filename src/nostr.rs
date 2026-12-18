@@ -2,13 +2,13 @@
 //! (kind 27235) naming this server's URL, the method, and a one-time challenge.
 
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::sync::Mutex;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bech32::{Bech32, Hrp};
-use secp256k1::schnorr::Signature;
-use secp256k1::{Secp256k1, VerifyOnly, XOnlyPublicKey};
+use secp256k1::XOnlyPublicKey;
+use secp256k1::schnorr::{self, Signature};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -24,8 +24,6 @@ const TAG_LEN: usize = 16;
 /// Consumed login challenges remembered until they expire. Only valid signed
 /// login attempts enter this map, so issuing challenges allocates nothing.
 const MAX_CONSUMED: usize = 100_000;
-
-static SECP: LazyLock<Secp256k1<VerifyOnly>> = LazyLock::new(Secp256k1::verification_only);
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct Event {
@@ -163,8 +161,7 @@ pub(crate) fn verify_http_auth(
     hex::decode_to_slice(&event.pubkey, &mut pubkey).map_err(|_| "The signed event is malformed.")?;
     hex::decode_to_slice(&event.sig, &mut signature).map_err(|_| "The signed event is malformed.")?;
     let pubkey = XOnlyPublicKey::from_byte_array(pubkey).map_err(|_| "The signer's public key is invalid.")?;
-    SECP.verify_schnorr(&Signature::from_byte_array(signature), &id, &pubkey)
-        .map_err(|_| "The signature is invalid.")?;
+    schnorr::verify(&Signature::from_byte_array(signature), &id, &pubkey).map_err(|_| "The signature is invalid.")?;
     Ok(event.pubkey.clone())
 }
 
@@ -205,11 +202,10 @@ pub(crate) mod tests {
 
     /// An event signed with the key `[secret; 32]`, as a NIP-07 extension would return it.
     pub(crate) fn sign(secret: u8, created_at: i64, tags: Vec<Vec<String>>) -> Event {
-        let secp = Secp256k1::new();
-        let keypair = Keypair::from_secret_key(&secp, &SecretKey::from_byte_array([secret; 32]).unwrap());
+        let keypair = Keypair::from_secret_key(&SecretKey::from_secret_bytes([secret; 32]).unwrap());
         let mut event = Event {
             id: String::new(),
-            pubkey: hex::encode(keypair.x_only_public_key().0.serialize()),
+            pubkey: hex::encode(keypair.x_only_public_key().0.to_byte_array()),
             created_at,
             kind: AUTH_KIND,
             tags,
@@ -218,7 +214,7 @@ pub(crate) mod tests {
         };
         let id = event_id(&event);
         event.id = hex::encode(id);
-        event.sig = hex::encode(secp.sign_schnorr_no_aux_rand(&id, &keypair).to_byte_array());
+        event.sig = hex::encode(schnorr::sign_no_aux_rand(&id, &keypair).to_byte_array());
         event
     }
 

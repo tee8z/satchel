@@ -206,9 +206,9 @@ fn blocks_section(csrf: &str, blocks: &[Block]) -> Markup {
             @if blocks.is_empty() {
                 p.muted { "No blocks." }
             } @else {
-                div.table {
+                div.table tabindex="0" role="region" aria-label="Blocked networks" {
                     table {
-                        thead { tr { th { "Network" } th { "Reason" } th { "Expires" } th { "Added" } th { "Actions" } } }
+                        thead { tr { th scope="col" { "Network" } th scope="col" { "Reason" } th scope="col" { "Expires" } th scope="col" { "Added" } th scope="col" { "Actions" } } }
                         tbody {
                             @for block in blocks {
                                 tr {
@@ -224,7 +224,7 @@ fn blocks_section(csrf: &str, blocks: &[Block]) -> Markup {
                                     td.actions {
                                         form.inline method="post" action=(format!("/admin/blocks/{}/remove", block.id)) {
                                             input type="hidden" name="csrf" value=(csrf);
-                                            button.secondary type="submit" { "Remove" }
+                                            button.danger type="submit" { "Remove" }
                                         }
                                     }
                                 }
@@ -242,7 +242,7 @@ fn blocks_section(csrf: &str, blocks: &[Block]) -> Markup {
                 input #block-reason name="reason" required maxlength=(MAX_REASON_CHARS);
                 label for="block-hours" { "Expires after (hours; leave empty for never)" }
                 input #block-hours name="hours" inputmode="numeric";
-                button type="submit" { "Block" }
+                button.danger type="submit" { "Block" }
             }
         }
     }
@@ -264,13 +264,13 @@ fn busy_table(table: &BusyTable<'_>) -> Markup {
         @if table.rows.is_empty() {
             p.muted { "None in the last 24 hours." }
         } @else {
-            div.table {
+            div.table tabindex="0" role="region" aria-label=(table.title) {
                 table {
                     thead {
                         tr {
-                            th { "Address" } th { (table.title) } th { "Accounts" }
-                            @if table.sats { th { "Sats" } }
-                            th { "Last" } th { "Actions" }
+                            th scope="col" { "Address" } th scope="col" { (table.title) } th scope="col" { "Accounts" }
+                            @if table.sats { th scope="col" { "Sats" } }
+                            th scope="col" { "Last" } th scope="col" { "Actions" }
                         }
                     }
                     tbody {
@@ -292,7 +292,7 @@ fn busy_table(table: &BusyTable<'_>) -> Markup {
                                                 input type="hidden" name="reason"
                                                     value=(format!("Busy: {} {} in 24 h", row.events, table.label));
                                                 input type="hidden" name="hours" value=(QUICK_BLOCK_HOURS);
-                                                button.secondary type="submit" { "Block " (cidr) }
+                                                button.danger type="submit" { "Block " (cidr) }
                                             }
                                         }
                                         None => {}

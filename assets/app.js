@@ -38,15 +38,30 @@ document.addEventListener("click", (event) => {
   if (target && target.closest("[data-scan-stop]")) stopScan();
 });
 
+function announce(text) {
+  const live = document.getElementById("live-status");
+  if (!live) return;
+  live.textContent = "";
+  requestAnimationFrame(() => {
+    live.textContent = text;
+  });
+}
+
 async function copyText(button) {
-  const label = button.textContent;
+  if (!button.dataset.copyLabel) {
+    button.dataset.copyLabel = button.textContent || "Copy";
+  }
+  const label = button.dataset.copyLabel;
+  if (button._copyTimer) clearTimeout(button._copyTimer);
   try {
     await navigator.clipboard.writeText(button.dataset.copy);
     button.textContent = "Copied";
+    announce("Copied to clipboard");
   } catch {
     button.textContent = "Copy failed";
+    announce("Copy failed");
   }
-  setTimeout(() => {
+  button._copyTimer = setTimeout(() => {
     button.textContent = label;
   }, 1500);
 }
