@@ -4,7 +4,6 @@ use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use anyhow::{Result, anyhow};
-use argon2::password_hash::SaltString;
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 
 use crate::util::{random_token, sha256};
@@ -58,9 +57,8 @@ pub(crate) static DUMMY_HASH: LazyLock<String> =
 pub(crate) fn hash_password(password: &str) -> Result<String> {
     let mut salt = [0u8; 16];
     getrandom::fill(&mut salt).map_err(|error| anyhow!("random source failed: {error}"))?;
-    let salt = SaltString::encode_b64(&salt).map_err(|error| anyhow!("cannot encode salt: {error}"))?;
     let hash = Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password_with_salt(password.as_bytes(), &salt)
         .map_err(|error| anyhow!("cannot hash password: {error}"))?;
     Ok(hash.to_string())
 }

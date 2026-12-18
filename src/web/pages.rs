@@ -101,7 +101,7 @@ pub(crate) fn layout(ctx: &Ctx<'_>, title: &str, content: Markup) -> Markup {
                 link rel="manifest" href=(assets::url("manifest.webmanifest"));
                 link rel="icon" type="image/svg+xml" href=(assets::url("icon.svg"));
                 link rel="apple-touch-icon" href=(assets::url("apple-touch-icon.png"));
-                meta name="theme-color" content="#151310";
+                meta name="theme-color" content="#081230";
                 script src=(assets::url("htmx.min.js")) defer {}
                 script src=(assets::url("app.js")) defer {}
             }
@@ -114,11 +114,11 @@ pub(crate) fn layout(ctx: &Ctx<'_>, title: &str, content: Markup) -> Markup {
                 }
                 header.top {
                     a.brand href="/" { (APP_NAME) }
-                    nav {
+                    nav aria-label="Primary" {
                         @match ctx.nav {
                             Nav::Visitor => {
-                                a href="/login" { "Log in" }
-                                a href="/signup" { "Sign up" }
+                                a href="/login" aria-current=[(title == "Log in").then_some("page")] { "Log in" }
+                                a href="/signup" aria-current=[(title.starts_with("Create ")).then_some("page")] { "Sign up" }
                             }
                             Nav::Member { username, csrf } => {
                                 a href="/wallet" aria-current=[(title == "Wallet").then_some("page")] { "Wallet" }
@@ -129,7 +129,7 @@ pub(crate) fn layout(ctx: &Ctx<'_>, title: &str, content: Markup) -> Markup {
                                 }
                             }
                             Nav::Operator { csrf } => {
-                                a href="/admin" { "Accounts" }
+                                a href="/admin" aria-current=[(title == "Operator").then_some("page")] { "Accounts" }
                                 form.inline method="post" action="/admin/logout" {
                                     input type="hidden" name="csrf" value=(csrf);
                                     button.link type="submit" { "Log out" }
@@ -146,6 +146,7 @@ pub(crate) fn layout(ctx: &Ctx<'_>, title: &str, content: Markup) -> Markup {
                     }
                 }
                 main #main { (content) }
+                div #live-status class="sr-only" role="status" aria-live="polite" aria-atomic="true" {}
                 footer {
                     p { "Custodial test wallet · Test sats have no value." }
                     p { "Unaudited software. Never send real bitcoin." }
@@ -176,7 +177,7 @@ pub(crate) fn landing(ctx: &Ctx<'_>, domain: &str) -> Markup {
         html! {
             section.landing {
                 div.hero-icon aria-hidden="true" { (icon("lightning")) }
-                p.network-badge { span.status-dot {} (ctx.network) }
+                p.network-badge { span.status-dot aria-hidden="true" {} (ctx.network) }
                 h1 { "Test sats. Real possibilities." }
                 p.lead {
                     "Your Lightning wallet for " strong { (ctx.network) } ". "
@@ -509,7 +510,7 @@ pub(crate) fn send_review(
         section.card.payment-review #send {
             p.eyebrow { "Review payment" }
             h2.review-amount { (sats(preview.amount_msat)) " " span { "sats" } }
-            p.network-badge { span.status-dot {} (network) }
+            p.network-badge { span.status-dot aria-hidden="true" {} (network) }
             dl.review-details {
                 dt { "To" } dd { (preview.recipient) }
                 @if !preview.description.is_empty() { dt { "Note" } dd { (preview.description) } }
@@ -688,7 +689,7 @@ pub(crate) fn wallet(ctx: &Ctx<'_>, page: &WalletPage<'_>) -> Markup {
                 WalletView::Home => {
                     div.page-heading {
                         h1 { "Your wallet" }
-                        p.network-badge { span.status-dot {} (ctx.network) }
+                        p.network-badge { span.status-dot aria-hidden="true" {} (ctx.network) }
                     }
                     section.card.summary {
                         p.label { "Available balance" }
@@ -696,7 +697,7 @@ pub(crate) fn wallet(ctx: &Ctx<'_>, page: &WalletPage<'_>) -> Markup {
                         @if page.frozen {
                             p.error role="alert" { "This account is frozen: it cannot send or receive. Contact the operator." }
                         }
-                        div.wallet-actions aria-label="Wallet actions" {
+                        div.wallet-actions role="group" aria-label="Wallet actions" {
                             a.button href="/wallet/send" { (icon("send")) "Send" }
                             a.button.secondary href="/wallet/receive" { (icon("receive")) "Receive" }
                         }
@@ -762,7 +763,7 @@ pub(crate) fn settings(ctx: &Ctx<'_>, page: &SettingsPage<'_>) -> Markup {
                     @if page.has_password {
                         form method="post" action="/settings/nostr/unlink" {
                             input type="hidden" name="csrf" value=(page.csrf);
-                            button.secondary type="submit" { "Unlink this key" }
+                            button.danger type="submit" { "Unlink this key" }
                         }
                     } @else {
                         p.muted { "Set a password below before unlinking Nostr." }
@@ -870,12 +871,12 @@ pub(crate) fn admin_dashboard(ctx: &Ctx<'_>, page: &AdminPage<'_>) -> Markup {
                 input #q name="q" value=(page.search) placeholder="username or sign-up address";
                 button.secondary type="submit" { "Search" }
             }
-            div.table {
+            div.table tabindex="0" role="region" aria-label="Accounts" {
                 table {
                     thead {
                         tr {
-                            th { "Account" } th { "Balance" } th { "Login" } th { "Created" } th { "Signed up from" }
-                            th { "Actions" }
+                            th scope="col" { "Account" } th scope="col" { "Balance" } th scope="col" { "Login" } th scope="col" { "Created" } th scope="col" { "Signed up from" }
+                            th scope="col" { "Actions" }
                         }
                     }
                     tbody {
@@ -893,7 +894,11 @@ pub(crate) fn admin_dashboard(ctx: &Ctx<'_>, page: &AdminPage<'_>) -> Markup {
                                     form.inline method="post" action=(format!("/admin/accounts/{}/freeze", account.id)) {
                                         input type="hidden" name="csrf" value=(page.csrf);
                                         input type="hidden" name="frozen" value=(if account.frozen { "0" } else { "1" });
-                                        button.secondary type="submit" { @if account.frozen { "Unfreeze" } @else { "Freeze" } }
+                                        @if account.frozen {
+                                            button.secondary type="submit" { "Unfreeze" }
+                                        } @else {
+                                            button.danger type="submit" { "Freeze" }
+                                        }
                                     }
                                     form.inline method="post" action=(format!("/admin/accounts/{}/credit", account.id)) {
                                         input type="hidden" name="csrf" value=(page.csrf);
@@ -910,4 +915,92 @@ pub(crate) fn admin_dashboard(ctx: &Ctx<'_>, page: &AdminPage<'_>) -> Markup {
             }
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    const APP_CSS: &str = include_str!("../../assets/app.css");
+
+    fn parse_hex(hex: &str) -> [f64; 3] {
+        let hex = hex.trim().strip_prefix('#').expect("hex color");
+        assert_eq!(hex.len(), 6, "expected 6-digit hex, got #{hex}");
+        let ch = |i| f64::from(u8::from_str_radix(&hex[i..i + 2], 16).unwrap()) / 255.0;
+        [ch(0), ch(2), ch(4)]
+    }
+
+    fn contrast(a: &str, b: &str) -> f64 {
+        let lum = |hex: &str| {
+            let [r, g, b] = parse_hex(hex).map(|c| {
+                if c <= 0.03928 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            });
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+        let (la, lb) = (lum(a), lum(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    fn css_var(name: &str) -> String {
+        let start = APP_CSS.find(":root {").expect(":root block");
+        let close = APP_CSS[start..].find('}').expect("closing brace");
+        for line in APP_CSS[start..start + close].lines() {
+            if let Some((k, v)) = line.split_once(':')
+                && k.trim() == name
+            {
+                return v.trim().trim_end_matches(';').to_owned();
+            }
+        }
+        panic!("missing {name} in :root");
+    }
+
+    #[test]
+    fn seventies_weather_theme_tokens_meet_wcag_aa() {
+        let page = css_var("--page");
+        let card = css_var("--card");
+        let ink = css_var("--ink");
+        let muted = css_var("--muted");
+        let field = css_var("--field");
+        let field_ink = css_var("--field-ink");
+        let accent = css_var("--accent");
+        let accent_ink = css_var("--accent-ink");
+        let sats = css_var("--sats");
+        let ok = css_var("--ok");
+        let ok_bg = css_var("--ok-bg");
+        let error = css_var("--error");
+        let error_bg = css_var("--error-bg");
+        let danger_fill = css_var("--danger-fill");
+        let danger_ink = css_var("--danger-ink");
+        let warn_bg = css_var("--warn-bg");
+        let warn_ink = css_var("--warn-ink");
+
+        // Coordinator 70s broadcast weather anchors (styles.css + newscast.css)
+        assert_eq!(page, "#081230");
+        assert_eq!(card, "#1b2f7a");
+        assert_eq!(ink, "#fff4dc");
+        assert_eq!(accent, "#ffc93c");
+        assert_eq!(sats, "#ff9d2b");
+
+        for (label, fg, bg, min) in [
+            ("ink on page", &ink, &page, 4.5),
+            ("ink on card slab", &ink, &card, 4.5),
+            ("muted on page", &muted, &page, 4.5),
+            ("muted on card slab", &muted, &card, 4.5),
+            ("field-ink on cream field", &field_ink, &field, 4.5),
+            ("accent on page", &accent, &page, 4.5),
+            ("accent on card slab", &accent, &card, 4.5),
+            ("accent-ink on accent", &accent_ink, &accent, 4.5),
+            ("sats on card slab", &sats, &card, 4.5),
+            ("ok on card slab", &ok, &card, 4.5),
+            ("ok on ok-bg", &ok, &ok_bg, 4.5),
+            ("error on error-bg", &error, &error_bg, 4.5),
+            ("danger-ink on danger-fill", &danger_ink, &danger_fill, 4.5),
+            ("warn-ink on warn-bg", &warn_ink, &warn_bg, 4.5),
+        ] {
+            let ratio = contrast(fg, bg);
+            assert!(ratio >= min, "{label} ({fg} on {bg}) contrast {ratio:.2}:1 < {min}:1");
+        }
+    }
 }
