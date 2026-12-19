@@ -1,7 +1,11 @@
 name: Release
 
-# Releases are explicitly dispatched; pushes and pull requests do not build.
+# Pushes to master build the x86_64-linux artifact for lab auto-deploy without
+# publishing; tagged releases are explicitly dispatched with publish=true.
 on:
+  push:
+    branches:
+      - master
   workflow_dispatch:
     inputs:
       publish:
@@ -14,8 +18,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: satchel-release-${{ github.ref }}
-  cancel-in-progress: false
+  group: satchel-release-${{ github.event_name == 'push' && 'master' || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -29,6 +33,7 @@ jobs:
       version: ${{ steps.metadata.outputs.version }}
       revision: ${{ steps.metadata.outputs.revision }}
       toolchain: ${{ steps.metadata.outputs.toolchain }}
+      targets: ${{ steps.metadata.outputs.targets }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,9 +41,10 @@ jobs:
       - name: Validate version, tag, and TLS dependency source
         id: metadata
         env:
-          PUBLISH: ${{ inputs.publish }}
+          PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
         run: |
           python3 - <<'PY'
+          import json
           import os
           from pathlib import Path
           import re
@@ -57,8 +63,26 @@ jobs:
               if os.environ["PUBLISH"] == "true":
                   if os.environ["GITHUB_REF_TYPE"] != "tag" or os.environ["GITHUB_REF_NAME"] != f"v{version}":
                       raise SystemExit("Publish from the tag matching Cargo.toml")
+              targets = [
+                  {
+                      "system": "x86_64-linux",
+                      "target": "x86_64-unknown-linux-gnu",
+                      "runner": "ubuntu-24.04",
+                  }
+              ]
+              if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
+                  targets.append(
+                      {
+                          "system": "aarch64-linux",
+                          "target": "aarch64-unknown-linux-gnu",
+                          "runner": "ubuntu-24.04-arm",
+                      }
+                  )
               with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-                  output.write(f"version={version}\nrevision={os.environ['GITHUB_SHA']}\ntoolchain={toolchain}\n")
+                  output.write(f"version={version}\n")
+                  output.write(f"revision={os.environ['GITHUB_SHA']}\n")
+                  output.write(f"toolchain={toolchain}\n")
+                  output.write(f"targets={json.dumps(targets, separators=(',', ':'))}\n")
 
           main()
           PY
@@ -71,13 +95,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - system: x86_64-linux
-            target: x86_64-unknown-linux-gnu
-            runner: ubuntu-24.04
-          - system: aarch64-linux
-            target: aarch64-unknown-linux-gnu
-            runner: ubuntu-24.04-arm
+        include: ${{ fromJSON(needs.prepare.outputs.targets) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -120,7 +138,7 @@ jobs:
   publish:
     name: Publish verified archives
     needs: [prepare, build]
-    if: inputs.publish
+    if: github.event_name == 'workflow_dispatch' && inputs.publish
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -150,7 +168,7 @@ jobs:
   image:
     name: Publish container image
     needs: [prepare, publish]
-    if: inputs.publish
+    if: github.event_name == 'workflow_dispatch' && inputs.publish
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:

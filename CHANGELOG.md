@@ -5,6 +5,11 @@ Notable changes to Satchel. The format follows
 [Semantic Versioning](https://semver.org/). Before 1.0, a minor version may
 rename configuration keys; the entry says so when it does.
 
+## [0.3.9] - 2026-12-19
+
+- Style the test network banner with 5day4cast's yellow diagonal stripes and dark ink so it matches the coordinator site (#38).
+- Build and upload the `x86_64-linux` release archive on `master` pushes (without publishing a GitHub Release) so lab auto-deploy can ship passing `master` commits automatically.
+
 ## [0.3.8] - 2026-12-18
 
 - Adopt 5day4cast's 70s broadcast weather theme across the wallet and operator pages (`#081230` night canvas, `#1b2f7a` cobalt slabs, warm cream ink and paper inputs, `#ffc93c` gold CTAs, three broadcast stripes, and `tabular-nums`), along with WCAG AA contrast verification, skip links, `:focus-visible` outlines, 44px touch targets, `autocomplete`/`role="alert"` form improvements, and `prefers-reduced-motion` support (#36).
